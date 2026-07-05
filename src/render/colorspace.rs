@@ -430,9 +430,6 @@ impl ColorSpace {
     /// - Lab: `[0, 100]`, `[a_min, a_max]`, `[b_min, b_max]`。
     /// - Separation / DeviceN: `[0.0, 1.0]` × n。
     /// - Unsupported: `[0.0, 1.0]`。
-    ///
-    /// 現時点では画像 XObject 描画タスクから使用される予定のため dead_code を許容する。
-    #[allow(dead_code)]
     pub(crate) fn default_decode(&self, bits_per_component: u32) -> Vec<(f64, f64)> {
         match self {
             ColorSpace::DeviceGray => vec![(0.0, 1.0)],

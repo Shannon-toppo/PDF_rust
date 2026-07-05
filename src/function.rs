@@ -707,13 +707,8 @@ impl Ps4Value {
     fn as_number(&self) -> f64 {
         match self {
             Ps4Value::Number(v) => *v,
-            Ps4Value::Bool(b) => {
-                if *b {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            Ps4Value::Bool(true) => 1.0,
+            Ps4Value::Bool(false) => 0.0,
             _ => 0.0,
         }
     }

@@ -461,6 +461,7 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   高速品質モード（AA 1x + 最近傍補間）、`page_size`（/Rotate 反映済み pt サイズ）
 - ✅ 画像描画: 画像 XObject とインライン画像（BI）。BitsPerComponent 1/2/4/8/16、
   `/Decode`、ImageMask（ステンシル）、SMask（アルファ）、JPEG（DCTDecode。baseline / progressive）、
+  CCITT / JBIG2（1bpp。`decode_stream` 経由の通常パス）、
   ExtGState `/ca`、回転・せん断 CTM（双線形/最近傍サンプリング）
 - ✅ 透明度（§11）— ExtGState の `/ca`（塗り）・`/CA`（線）・`/BM`
   （ブレンドモード）と、Form XObject の透明グループ（`/Group <</S /Transparency>>`）。

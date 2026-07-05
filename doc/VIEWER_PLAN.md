@@ -1,7 +1,7 @@
 # PDF ビューワー実装計画
 
 `pdf_rust` を土台に PDF ビューワーを構築するための不足機能の棚卸しとフェーズ計画。
-（作成: 2026-06-10。現状調査に基づく。進捗に応じて各フェーズのチェックボックスを更新すること）
+（作成: 2026-06-10、最終更新: 2026-07-06。現状調査に基づく。進捗に応じて各フェーズのチェックボックスを更新すること）
 
 ## 前提（委譲時も必ず守る制約）
 
@@ -157,7 +157,8 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
 
 優先順: CFF → 暗号化（空パスワード優先）→ シェーディング → 透明度 → CCITT。
 「手元の実 PDF が表示できない」事例ドリブンで進める。
-現状: CFF・暗号化・シェーディング・透明度・CCITT・JBIG2・progressive JPEG まで完了（2026-06-20）。
+現状: CFF・暗号化・シェーディング・透明度・CCITT・JBIG2・progressive JPEG まで完了
+（2026-06-20。JBIG2 は描画パスの配線漏れがあり 2026-07-06 に修正 — 下記セッション 5 参照）。
 
 - [x] CFF/Type1 チャーストリング解釈（実世界 PDF の多数派。3,000–5,000 行級）
       — `src/cff.rs`（CFF パーサ + Type 2 解釈器）と `src/cff_strings.rs`
@@ -256,6 +257,15 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
         HENABLESKIP は未対応エラー（実 PDF の出現が稀）。検証: ユニット
         17 増（pattern_dict 5 + halftone_region 11 + mod 1: pattern→
         halftone セグメント連鎖の `decode` 完走）
+      - セッション 5（2026-07-06、完了）: **描画パスの配線漏れ修正**。
+        `decode_stream` は JBIG2 対応済みだったが、`render/image.rs` の
+        非対応コーデックのスキップ判定に `JBIG2Decode` が残っており、JBIG2 画像
+        XObject / ImageMask が一切描画されていなかった（フィルタ単体の
+        ユニットテストのみで、描画までの統合テストが無く発覚が遅れた）。
+        スキップ対象を JPX のみに修正し、`tests/jbig2_integration.rs` を
+        新設（decode_stream 配線 + XObject 描画 + 保存往復のピクセル検証）。
+        **教訓: フィルタ実装の完了条件に「render_page までの統合テスト」を
+        含めること**（CCITT は ccitt_integration.rs で担保済みだった）
 - [x] progressive JPEG（`filters/dct.rs` の拡張。スキャン文書・写真系で遭遇）
       （2026-06-20 完了）。SOF2 を baseline と同じデコーダ内に統合し、スペクトル
       選択（Ss/Se）と逐次近似（Ah/Al）の複数スキャンを成分ごとの係数バッファ
@@ -273,7 +283,12 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
       奇数サイズで誤差比較）+ 既存の切り詰め/破壊 fuzz に progressive を追加。
       フィクスチャ生成は `tests/fixtures/gen_progressive_jpeg_fixtures.py`
 - [ ] `/Mask`（ステンシル・カラーキー）
+- [ ] ExtGState `/SMask`（ソフトマスク。luminosity/alpha グループ。
+      透明度実装時は無視とした — ブラウザ生成 PDF で遭遇し得るため /Mask と併せて優先度中）
+- [ ] シェーディング残り: Type 1（関数ベース）・Type 4–7（メッシュ）・
+      uncolored Tiling の正確な色注入（現状は近似）
 - [ ] 縦書き（Identity-V。和文ビューワーとしては将来必要）
+- [ ] JPXDecode（JPEG 2000。実 PDF での出現は稀。規模大のため最後尾）
 
 **委譲**: 暗号プリミティブ（MD5/SHA/RC4/AES 単体）は **Sonnet 可**
 （公式テストベクタで完全検証できる）。セキュリティハンドラ統合・CFF・
@@ -359,16 +374,40 @@ doc.page_size(index) -> Result<(f64, f64)>  // /Rotate 反映済み論理サイ�
 ## 推奨経路
 
 ~~最短で「動くビューワー」: Phase 1 → 2 → 5~~ → **達成済み**（Phase 1–5 完了。
-ビューワーは `../PDF_Viewer_rust` で稼働中）。
+ビューワーは `../PDF_Viewer_rust` で稼働中）。Phase 7・8 も完了。
+Phase 6 の当初優先列（CFF → 暗号化 → シェーディング → 透明度 → CCITT →
+JBIG2 → progressive JPEG）も完了。
 
-次に効く順（`MISSING_FEATURES.md` の提案どおり）:
+残タスクの推奨順（2026-07-06 更新）:
 
-1. ~~**Phase 7**（領域レンダリング・キャンセル）~~ → **完了**（2026-06-12。
-   ビューワー側のタイル描画・ワーカースレッド化は `../PDF_Viewer_rust` 側の作業）
-2. ~~**Phase 8**（検索・選択）~~ → **完了**（2026-06-12。ビューワー側の
-   Ctrl+F UI・テキスト選択実装と、その過程でのヒットテストヘルパ要否判断が残）
-3. **Phase 6**（実 PDF カバレッジ）— CFF → 暗号化（空パスワード優先）→
-   シェーディング → 透明度 → CCITT の順。表示できない実例ドリブンで進める
+1. **`/Mask` + ExtGState `/SMask`**（Phase 6 残）— ステンシル/カラーキーと
+   ソフトマスク。ブラウザ生成 PDF・デザイン系 PDF で遭遇しやすく、
+   「画像が不透明の矩形で潰れる」形で目に付きやすい
+2. **Type3 フォント**（Phase 6 残）— TeX 系（古い dvips 出力）で遭遇。
+   コンテントストリームの再帰描画なので Form XObject の機構を流用できる
+3. **Phase 8 の選択支援検証** — `../PDF_Viewer_rust` 側でテキスト選択を
+   実装するときに `span/glyph_at(point)` ヘルパの要否を判断
+4. **シェーディング Type 4–7（メッシュ）・Type 1（関数ベース）** — 遭遇したら
+5. **縦書き（Identity-V）・JPX** — 事例が出るまで保留
 
-Phase 6 は粒度が大きいので、着手時に「CFF だけ」「暗号化だけ」を
-1 単位として切り出す。
+いずれも「手元の実 PDF が表示できない」事例ドリブンで優先度を入れ替えてよい。
+
+## コード健全性監査（2026-07-06）
+
+プランとコードの突き合わせ時に実施した監査の結果。
+
+- **修正済み**: ① JBIG2 描画パスの配線漏れ（Phase 6 セッション 5 参照）。
+  ② `render/image.rs` モジュールドキュメントの陳腐化（JBIG2 / progressive
+  JPEG を「非対応」と記載したまま）。③ `render/colorspace.rs`
+  `default_decode` の陳腐化した `#[allow(dead_code)]`（実際は使用中）。
+  ④ clippy `collapsible_match` 1 件（`function.rs` の `Ps4Value::as_number`）。
+- **意図的に残す dead_code**（コメントで理由説明済み・容認）:
+  `cff.rs` の `charset`（間接利用）、`truetype.rs` の `index_to_loc_format`
+  （解析済みフィールドの保持）、`filters/jbig2/mod.rs` の
+  `SegmentArtifact::Table`（カスタム Huffman テーブルは組み立てるが、
+  Huffman 経路の symbol/text region が未対応のため現状未消費。
+  Huffman 経路対応時に使われる）。
+- **その場凌ぎの回避策は検出されず**: 「未対応 → 読み飛ばし/明示エラーへの
+  縮退」はいずれも仕様（耐故障性）として設計・文書化されており、TODO/FIXME/
+  HACK マーカーもゼロ。DCT の progressive スキャンでのハフマンテーブル
+  クローンはスキャン単位（MCU 単位ではない）でコストは無視できる。
