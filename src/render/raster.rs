@@ -123,6 +123,23 @@ impl Mask {
         }
     }
 
+    /// 既存の被覆率バッファ（行優先、長さ `width * height`）からマスクを作る。
+    ///
+    /// ExtGState `/SMask`（ソフトマスク）のように、パスではなくピクセルごとの
+    /// 被覆率を直接計算して構築する用途に使う。長さが合わない場合は 0 で
+    /// 補い、余剰は切り捨てる（耐故障性）。
+    pub fn from_coverage(width: u32, height: u32, mut data: Vec<u8>) -> Mask {
+        let width = width.max(1);
+        let height = height.max(1);
+        let len = (width as usize) * (height as usize);
+        data.resize(len, 0);
+        Mask {
+            width,
+            height,
+            data,
+        }
+    }
+
     /// 別マスクとの交差（255 正規化の乗算）で自身を更新する（入れ子クリップ用）。
     ///
     /// サイズが異なる場合は両者の共通範囲のみ掛け合わせ、自身の範囲外は 0 にする。

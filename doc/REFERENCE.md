@@ -400,7 +400,7 @@ PDF は追記による更新（incremental update）が可能で、その場合 
 | `filters::dct` | JPEG（DCTDecode）デコーダ。baseline / extended-sequential / progressive。ハフマン復号 + 浮動小数 IDCT + 双線形クロマアップサンプリング、YCbCr/YCCK 色変換 |
 | `function` | PDF 関数（§7.10）インタプリタ。Type 0（サンプル）/ 2（指数）/ 3（継ぎ接ぎ）/ 4（PostScript 電卓） |
 | `encoding` | 単純フォントのエンコーディング解決（Standard/MacRoman/`/Differences`/グリフ名） |
-| `render` | ラスタライザ。`pixmap`（RGBA + PNG 出力。通常出力は不透明、透明グループ用に `new_transparent` でアルファ可変バッファも作れる）/ `path`（行列・ベジェ平坦化）/ `raster`（AA スキャンライン塗り・ストローク・クリップ。ブレンドモード対応の `_blended` 変種あり）/ `state`（演算解釈 + 注釈外観 `/AP` の描画。透明グループ Form は `offscreens` スタックに同サイズの透明 Pixmap を積んで内容を蓄積し、離脱時に親へ `composite_from` で合成）/ `text`（描画用フォント解決）/ `colorspace`（色空間 → sRGB）/ `image`（画像 XObject・インライン画像の描画）/ `shading`（Axial/Radial）/ `pattern`（Tiling/Shading パターン）/ `blend`（ブレンドモード 16 種 + 非分離可能の Hue/Sat/Lum 用 SetLum・SetSat・clip_color）。`RenderOptions` で領域（タイル）レンダリング（基底 CTM へ `translate(-x,-y)` 合成）・協調キャンセル（`AtomicBool`、演算ループ/グリフ/画像行単位で確認）・品質切替を制御 |
+| `render` | ラスタライザ。`pixmap`（RGBA + PNG 出力。通常出力は不透明、透明グループ用に `new_transparent` でアルファ可変バッファも作れる）/ `path`（行列・ベジェ平坦化）/ `raster`（AA スキャンライン塗り・ストローク・クリップ。ブレンドモード対応の `_blended` 変種あり）/ `state`（演算解釈 + 注釈外観 `/AP` の描画。透明グループ Form は `offscreens` スタックに同サイズの透明 Pixmap を積んで内容を蓄積し、離脱時に親へ `composite_from` で合成。ExtGState `/SMask` は `/G` グループを同機構でオフスクリーンへ描いて輝度/アルファの被覆率 `Mask` を生成し、全描画でクリップと交差適用）/ `text`（描画用フォント解決）/ `colorspace`（色空間 → sRGB）/ `image`（画像 XObject・インライン画像の描画）/ `shading`（Axial/Radial）/ `pattern`（Tiling/Shading パターン）/ `blend`（ブレンドモード 16 種 + 非分離可能の Hue/Sat/Lum 用 SetLum・SetSat・clip_color）。`RenderOptions` で領域（タイル）レンダリング（基底 CTM へ `translate(-x,-y)` 合成）・協調キャンセル（`AtomicBool`、演算ループ/グリフ/画像行単位で確認）・品質切替を制御 |
 
 ### 4.2 設計上の選択
 
@@ -460,7 +460,9 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   キャンセル（`PdfError::Cancelled`）、出力バッファ再利用、注釈の ON/OFF、
   高速品質モード（AA 1x + 最近傍補間）、`page_size`（/Rotate 反映済み pt サイズ）
 - ✅ 画像描画: 画像 XObject とインライン画像（BI）。BitsPerComponent 1/2/4/8/16、
-  `/Decode`、ImageMask（ステンシル）、SMask（アルファ）、JPEG（DCTDecode。baseline / progressive）、
+  `/Decode`、ImageMask（ステンシル）、SMask（アルファ）、`/Mask`（ステンシル
+  マスク = `/ImageMask` 画像参照・カラーキーマスク = 生サンプル範囲配列。
+  `/SMask` 併存時は `/SMask` 優先）、JPEG（DCTDecode。baseline / progressive）、
   CCITT / JBIG2（1bpp。`decode_stream` 経由の通常パス）、
   ExtGState `/ca`、回転・せん断 CTM（双線形/最近傍サンプリング）
 - ✅ 透明度（§11）— ExtGState の `/ca`（塗り）・`/CA`（線）・`/BM`
@@ -469,6 +471,14 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   ColorDodge/ColorBurn/HardLight/SoftLight/Difference/Exclusion）と非分離可能
   4 種（Hue/Saturation/Color/Luminosity）。透明グループはオフスクリーン RGBA
   Pixmap に内部内容を蓄積してから親へ §11.3.4 の合成式で 1 単位として合成する
+- ✅ ExtGState `/SMask`（ソフトマスク、§11.6.4.3/§11.6.5.2）— `/S /Luminosity`
+  （`/BC` 背景色対応。既定は黒）と `/S /Alpha`。`/G` の透明グループを `gs`
+  実行時点の CTM でオフスクリーンにレンダリングして被覆率マスクを生成し、
+  以後の塗り・線・テキスト・画像・シェーディング・透明グループ合成のすべてに
+  クリップとの交差として適用する。`/TR` 転送関数（PDF 関数。`/Identity` は恒等、
+  配列は先頭のみ）対応。`/SMask /None` で解除、`q`/`Q` で退避・復元。
+  不正な辞書（`/G` 欠落等）は無視。isolated/knockout の細部は透明グループと
+  同等（isolated 相当）、`/BC` の輝度はグループ色空間を見ず成分平均で近似
 - ✅ 色空間: DeviceGray/RGB/CMYK、Indexed、ICCBased（/N・/Alternate 近似）、
   Separation/DeviceN（tint 変換 = PDF 関数 Type 0/2/3/4 インタプリタ）、
   CalGray/CalRGB（Device 同一視）、Lab（近似変換）
@@ -511,10 +521,21 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   uncolored Tiling は内部色をそのまま使う近似（仕様完全準拠ではない）
 - ⚠️ CFF（`.otf` / FontFile3 の OpenType・Type1C・CIDFontType0C）は
   自前の Type 2 解釈器で描画可能。Type1（旧式 eexec）はシステムフォント代替の近似
-- ❌ レンダリング: `/Mask`（ステンシル・カラーキー）、Type3 フォント、
+- ✅ 画像 `/Mask` — ストリーム参照（`/ImageMask` 画像）のステンシルマスクと、
+  整数配列のカラーキーマスク（`[min1 max1 ...]`。/Decode 適用前の生サンプル
+  範囲）。サイズ違いは最近傍リサンプル。ステンシルは `/Decode [1 0]` で極性
+  反転。`/SMask` 併存時は仕様どおり `/SMask` を優先。不正な `/Mask` は無視して
+  不透明に描く
+- ✅ Type3 フォント（`/Subtype /Type3`。PDF §9.6.5）— CharProc
+  （グリフのコンテントストリーム）を「FontMatrix × テキストレンダリング行列」の
+  下で Form XObject と同じ再帰機構で実行して描画する。`d0`（色付き）/ `d1`
+  （形状のみ。CharProc 内の色・画像演算を無視しテキスト塗り色で描く）に対応。
+  字送りは `/Widths`（グリフ空間）を FontMatrix で em 換算。CharProc の
+  リソースはフォント `/Resources`、無ければ呼び出し元へフォールバック。
+  簡略化: `d1` の bbox クリップは省略、`/Encoding` は `/Differences` のみ解釈
+- ❌ レンダリング:
   画像境界のアンチエイリアス、透明グループの `/I`（isolated）/`/K`（knockout）
-  詳細フラグ（実装は isolated 相当のみ）、ExtGState 経由の `/SMask`
-  （ソフトマスク：画像 XObject 由来のものは対応、ExtGState グループマスクは無視）
+  詳細フラグ（実装は isolated 相当のみ。ExtGState `/SMask` は上記のとおり対応済み）
 - ❌ 増分更新での保存（電子署名は保存すると無効になる）
 - ❌ レイアウト解析 — テキスト抽出は読み上げ順のヒューリスティック
 - ❌ ToUnicode の無い CID フォント、`/Differences` エンコーディングは近似

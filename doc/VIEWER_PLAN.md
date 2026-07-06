@@ -79,8 +79,9 @@ encoding 6 + render/text 6 + render 統合 5（標準代替・埋め込み往復
 
 実績: 3 タスクに分割して Opus へ委譲（①glyf デコーダ + symbolic cmap、②encoding 表、
 ③レンダラ統合。①②は並列、③は ①② の API を引き継ぎ事項としてプロンプトに明記）。
-既知の制限: CFF/Type1 はシステムフォント代替で近似（代替無しは字送りのみ）、Type3 未対応、
+既知の制限: CFF/Type1 はシステムフォント代替で近似（代替無しは字送りのみ）、
 `Tr` 4–7 のクリップ成分は無視、Type0 の Encoding は Identity 扱い。
+（Type3 フォントは Phase 6 で対応済み — 下記参照）
 
 ## Phase 3: 画像と色 — 規模: 大（JPEG が大半） ✅ 完了（2026-06-11）
 
@@ -171,7 +172,28 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
       CFF2 は明示的に拒否する。検証: cff::tests（10）+ tests/cff_integration.rs
       で OTTO sfnt（Source Han Sans JP）の `'A'` / `'あ'` の outline デコードを
       確認
-- [ ] Type3 フォント（コンテントストリームの再帰描画）
+- [x] Type3 フォント（コンテントストリームの再帰描画）（2026-07-06）—
+      `/Subtype /Type3` をレンダラで描画（PDF §9.6.5）。`render/text.rs` の
+      `RenderFont` に `Type3Data`（`/FontMatrix`・`/CharProcs`・`/Encoding`
+      `/Differences` の code→グリフ名・`/Resources`）を追加し、`render/state.rs`
+      の `show_text` が Type3 を検出して `draw_type3_glyph` へ分岐する。CharProc は
+      「FontMatrix × テキストレンダリング行列（Tfs·Th・Trise・Tm・CTM 合成）」の
+      下で **Form XObject の `Do` と同じ再帰機構**（既存の `MAX_XOBJECT_DEPTH`
+      深さガードに相乗り）でコンテントストリームとして実行する。`d0` は色付き
+      グリフ（CharProc 内の色演算が有効）、`d1` は形状のみグリフで CharProc 内の
+      色・画像・シェーディング演算子（`is_color_or_image_op`）を無視して
+      テキスト状態の塗り色で描く（`type3_color_locked` フラグ）。字送りは
+      `/Widths`（グリフ空間）を FontMatrix の水平スケールで em 換算する
+      （`text.rs` の `type3_width_scale` を `WidthSource::load_widths` で適用。
+      描画側・抽出側で共通）。CharProc 実行のリソースはフォントの `/Resources`、
+      無ければ呼び出し元（ページ／Form）へフォールバック。`Tr` 3/7（不可視）と
+      整合。CharProc 欠落・不正 FontMatrix は読み飛ばして継続。
+      簡略化: `d1` の bbox（llx lly urx ury）によるクリップは省略した（描画結果は
+      bbox 内に収まる想定）。`/Encoding` は `/Differences` のみ解釈（基底
+      エンコーディング名から CharProcs 名への写像は行わない。実 Type3 は
+      Differences で全コードを定義するのが通例）。検証:
+      `tests/type3_integration.rs` 6（d0 色付き・d1 テキスト色・字送り・欠落
+      読み飛ばし・再帰終了・往復一致・抽出回帰なし）
 - [x] 暗号化 PDF: RC4/AES-128/AES-256 + MD5/SHA-2 自前実装（2026-06-19 完了。
       V1/R2・V2/R3・V4/R4（RC4-128 / AESV2）・V5/R6（AESV3）に対応。
       ユーザーパスワード認証で復号、再保存は平文化。`tests/fixtures/gen_encrypted_pdfs.py`
@@ -200,7 +222,8 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
       合成する（PDF §11.3.4 の合成式）。検証: blend ユニット 7 + pixmap
       ユニット 4（不透明/透明バッファの合成、composite_from）+ state
       ユニット 4（`/ca`・`/CA`・`/BM Multiply`・透明グループの 1 単位合成）。
-      `/SMask`・isolated/knockout の細部は SMask は無視、isolated 扱い相当のみ）
+      isolated/knockout の細部は isolated 扱い相当のみ。ExtGState の `/SMask` は
+      当時は無視としたが 2026-07-06 に対応済み — 下記「ExtGState `/SMask`」参照）
 - [x] CCITTFaxDecode（スキャン文書）— `src/filters/ccitt.rs`。T.4 1D (MH)・
       T.4 2D (MR)・T.6 (MMR) の全方式を 1 つのデコーダで処理する。`/K`
       `Columns` `Rows` `EndOfBlock` `EndOfLine` `EncodedByteAlign` `BlackIs1`
@@ -282,9 +305,32 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
       統合 7（Pillow で生成した progressive フィクスチャ `prog_*` を 4:4:4/4:2:0・
       奇数サイズで誤差比較）+ 既存の切り詰め/破壊 fuzz に progressive を追加。
       フィクスチャ生成は `tests/fixtures/gen_progressive_jpeg_fixtures.py`
-- [ ] `/Mask`（ステンシル・カラーキー）
-- [ ] ExtGState `/SMask`（ソフトマスク。luminosity/alpha グループ。
-      透明度実装時は無視とした — ブラウザ生成 PDF で遭遇し得るため /Mask と併せて優先度中）
+- [x] `/Mask`（ステンシル・カラーキー）（2026-07-06）— `render/image.rs` の
+      `decode_image` パスに実装。ストリーム参照は `/ImageMask` 画像として展開し
+      （`decode_stencil_bits` を ImageMask 本体と共有）、マスクが「マスクする」を
+      示す位置のベースピクセルのアルファを 0 にする。`/Decode [1 0]` で極性反転。
+      整数配列はカラーキーマスクとして本体の生サンプル（/Decode 適用前）を再走査し、
+      全成分が範囲内のピクセルを透明化。サイズ違いは最近傍リサンプル（`apply_smask`
+      と同方式）。`/SMask` 併存時は `/SMask` を優先し `/Mask` は無視。不正な `/Mask`
+      （参照先が無い・ImageMask でない・成分数不一致等）は無視して不透明描画。
+      検証: image ユニット 7 増（ステンシル抜き・極性反転・リサンプル・カラーキー抜き・
+      不正配列無視・SMask 優先・壊れステンシル無視）+ 統合 `tests/mask_integration.rs`
+      3（ステンシル／カラーキーの描画ピクセル + 往復一致、壊れマスクの不透明描画）
+- [x] ExtGState `/SMask`（ソフトマスク。luminosity/alpha グループ）（2026-07-06）—
+      `render/state.rs` の `gs` 演算子で `/SMask` 辞書をパースし、`/G`
+      （透明グループ Form）を **gs 実行時点の CTM** でオフスクリーン Pixmap に
+      レンダリングして被覆率マスク（`raster::Mask`）を生成、`GraphicsState` の
+      `soft_mask` に保持する。以後の塗り・線・テキスト・画像・シェーディング・
+      透明グループ合成のすべてで既存クリップとの交差（`effective_clip`）として
+      適用する。`/S /Luminosity` は `/BC`（既定黒）を敷いた不透明バッファへ描いて
+      輝度（0.3R+0.59G+0.11B）を、`/S /Alpha` は透明バッファのアルファ値を被覆率
+      とする。`/TR` は PDF 関数を 256 エントリ LUT 化して適用（`/Identity` は恒等）。
+      `/SMask /None` で解除、`q`/`Q` で退避・復元。不正辞書（`/G` 欠落等）は無視。
+      簡略化: isolated/knockout は既存の透明グループと同等（isolated 相当）、
+      `/TR` 配列は先頭のみ、`/BC` の輝度は成分平均で近似（グループ色空間は見ない）。
+      検証: state ユニット 8（Luminosity/Alpha/None 解除/q Q 復元/TR 反転/BC 白/
+      不正辞書無視/クリップ交差）+ 統合 `tests/smask_integration.rs` 4
+      （Luminosity・Alpha・/None 解除の描画ピクセル + 保存往復一致、不正辞書）
 - [ ] シェーディング残り: Type 1（関数ベース）・Type 4–7（メッシュ）・
       uncolored Tiling の正確な色注入（現状は近似）
 - [ ] 縦書き（Identity-V。和文ビューワーとしては将来必要）
@@ -376,15 +422,15 @@ doc.page_size(index) -> Result<(f64, f64)>  // /Rotate 反映済み論理サイ�
 ~~最短で「動くビューワー」: Phase 1 → 2 → 5~~ → **達成済み**（Phase 1–5 完了。
 ビューワーは `../PDF_Viewer_rust` で稼働中）。Phase 7・8 も完了。
 Phase 6 の当初優先列（CFF → 暗号化 → シェーディング → 透明度 → CCITT →
-JBIG2 → progressive JPEG）も完了。
+JBIG2 → progressive JPEG）も完了。Type3 フォントも対応済み（2026-07-06）。
 
 残タスクの推奨順（2026-07-06 更新）:
 
-1. **`/Mask` + ExtGState `/SMask`**（Phase 6 残）— ステンシル/カラーキーと
-   ソフトマスク。ブラウザ生成 PDF・デザイン系 PDF で遭遇しやすく、
-   「画像が不透明の矩形で潰れる」形で目に付きやすい
-2. **Type3 フォント**（Phase 6 残）— TeX 系（古い dvips 出力）で遭遇。
-   コンテントストリームの再帰描画なので Form XObject の機構を流用できる
+1. ~~**ExtGState `/SMask`**（Phase 6 残）~~ → **完了**（2026-07-06。画像 `/Mask`
+   （ステンシル・カラーキー）と同日に実装。上記チェック参照）
+2. ~~**Type3 フォント**（Phase 6 残）~~ → **完了**（2026-07-06。TeX 系
+   （古い dvips 出力）で遭遇。CharProc を Form XObject の `Do` 再帰機構で
+   実行。上記 Phase 6 チェック参照）
 3. **Phase 8 の選択支援検証** — `../PDF_Viewer_rust` 側でテキスト選択を
    実装するときに `span/glyph_at(point)` ヘルパの要否を判断
 4. **シェーディング Type 4–7（メッシュ）・Type 1（関数ベース）** — 遭遇したら
