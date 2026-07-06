@@ -89,6 +89,13 @@ struct GraphicsState {
     stroke_pattern: Option<Rc<Pattern>>,
     /// 現在のクリップマスク。`None` はクリップなし。
     clip: Option<Mask>,
+    /// ExtGState `/SMask`（ソフトマスク）による被覆率マスク。`None` はマスクなし。
+    ///
+    /// `gs` 実行時点の CTM で `/G`（透明グループ）をレンダリングして生成した
+    /// デバイス空間の被覆率マップ。クリップと同様、以後の全描画で被覆率を
+    /// 乗算する（[`effective_clip`](Renderer::effective_clip) で `clip` と交差）。
+    /// `q`/`Q` で他の状態と一緒に退避・復元される。
+    soft_mask: Option<Mask>,
 
     // --- テキスト状態（`q`/`Q` で退避・復元される側）---
     /// 現在フォント（解決済み描画情報）。`Tf` で設定。
@@ -130,6 +137,7 @@ impl GraphicsState {
             fill_pattern: None,
             stroke_pattern: None,
             clip: None,
+            soft_mask: None,
             font: None,
             font_size: 0.0,
             char_spacing: 0.0,
@@ -663,6 +671,8 @@ impl<'a> Renderer<'a> {
     /// 描画後はパスをリセットする（PDF のパス描画演算子の規定）。
     fn paint(&mut self, do_fill: bool, do_stroke: bool, fill_rule: FillRule) {
         let gs = self.gs();
+        // クリップ ∩ ソフトマスクの実効クリップ（塗り・線で共有）。
+        let eff_clip = self.effective_clip(&gs);
 
         // 塗り（デバイス空間へ変換してから）。
         if do_fill && !self.path.is_empty() {
@@ -677,7 +687,7 @@ impl<'a> Renderer<'a> {
                     fill_rule,
                     gs.fill_color,
                     gs.fill_alpha,
-                    gs.clip.as_ref(),
+                    eff_clip.as_ref(),
                     subsamples,
                     gs.blend_mode,
                 );
@@ -708,7 +718,7 @@ impl<'a> Renderer<'a> {
                     FillRule::NonZero,
                     gs.stroke_color,
                     gs.stroke_alpha,
-                    gs.clip.as_ref(),
+                    eff_clip.as_ref(),
                     subsamples,
                     gs.blend_mode,
                 );
@@ -832,6 +842,22 @@ impl<'a> Renderer<'a> {
                 _ => {}
             }
         }
+        // /SMask: ソフトマスク（グループマスク）。名前 /None で解除、
+        // 辞書ならマスクを生成して現在状態に保持する。
+        match self.doc.dict_get(&dict, "SMask") {
+            Some(Object::Name(n)) if n == "None" => {
+                self.gs_mut().soft_mask = None;
+            }
+            Some(Object::Dictionary(sm)) => {
+                let sm = sm.clone();
+                let mask = self.build_soft_mask(&sm);
+                // 生成に失敗（不正辞書等）した場合は既存のマスクを維持する。
+                if let Some(m) = mask {
+                    self.gs_mut().soft_mask = Some(m);
+                }
+            }
+            _ => {}
+        }
         // /D は [配列 phase] の入れ子。
         if let Some(Object::Array(d)) = self.doc.dict_get(&dict, "D") {
             let d = d.clone();
@@ -847,6 +873,250 @@ impl<'a> Renderer<'a> {
                 let gs = self.gs_mut();
                 gs.dash = dash;
                 gs.dash_phase = phase;
+            }
+        }
+    }
+
+    /// ExtGState `/SMask` 辞書からソフトマスクを生成する（§11.6.5.2）。
+    ///
+    /// `/G`（透明グループの Form XObject）を **`gs` 実行時点の CTM** で
+    /// オフスクリーンにレンダリングし、各ピクセルの被覆率を求める:
+    ///
+    /// - `/S /Luminosity`: 合成後の輝度（0.3R+0.59G+0.11B）。グループの背景と
+    ///   BBox 外は `/BC`（背景色。既定は黒 = 輝度 0）で初期化する。
+    /// - `/S /Alpha`: そのピクセルの不透明度。BBox 外は 0。
+    ///
+    /// `/TR`（転送関数）があれば被覆率へ適用する。`/Identity` 名または未指定は
+    /// 恒等。生成できない（`/G` 欠落・BBox 不正等）場合は `None`。
+    ///
+    /// 簡略化: isolated/knockout の細部は既存の透明グループと同等（isolated 相当）。
+    /// `/TR` が配列の場合は先頭の関数のみ使用する。
+    fn build_soft_mask(&mut self, smask: &Dictionary) -> Option<Mask> {
+        // /G は透明グループの Form XObject（ストリーム）。
+        let g_stream = match self.doc.dict_get(smask, "G") {
+            Some(Object::Stream(s)) => s.clone(),
+            _ => return None,
+        };
+        if g_stream.dict.get("Subtype").and_then(|o| o.as_name().ok()) != Some("Form") {
+            return None;
+        }
+
+        // /S: Luminosity（既定）か Alpha。
+        let is_luminosity =
+            self.doc.dict_get(smask, "S").and_then(|o| o.as_name().ok()) != Some("Alpha");
+
+        // /BC: 背景色（Luminosity のみ。既定は黒 = 輝度 0）。
+        // グループの色空間は問わず、成分の平均を輝度近似の初期値に使う。
+        let bc_luma: f64 = if is_luminosity {
+            match self.doc.dict_get(smask, "BC") {
+                Some(Object::Array(a)) => {
+                    let nums: Vec<f64> = a
+                        .iter()
+                        .filter_map(|o| self.doc.resolve(o).as_number().ok())
+                        .collect();
+                    if nums.is_empty() {
+                        0.0
+                    } else {
+                        (nums.iter().sum::<f64>() / nums.len() as f64).clamp(0.0, 1.0)
+                    }
+                }
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        // 背景輝度の 8bit 値（BBox 外・未描画部の既定被覆率）。
+        let bc_u8 = (bc_luma * 255.0 + 0.5) as u8;
+
+        // /TR: 転送関数（/Identity 名は恒等、辞書/ストリームは PDF 関数）。
+        let tr = match self.doc.dict_get(smask, "TR") {
+            Some(Object::Name(n)) if n == "Identity" => None,
+            Some(o @ Object::Dictionary(_)) | Some(o @ Object::Stream(_)) => {
+                crate::function::PdfFunction::from_object(self.doc, &o.clone()).ok()
+            }
+            Some(Object::Array(a)) => a
+                .first()
+                .and_then(|o| crate::function::PdfFunction::from_object(self.doc, o).ok()),
+            _ => None,
+        };
+
+        let width = self.target_width();
+        let height = self.target_height();
+        // マスク生成時の CTM（gs 実行時点）。
+        let ctm = self.gs().ctm;
+
+        // グループをレンダリングするオフスクリーン。
+        // Luminosity は「背景 = /BC」を敷いてから合成する必要があるため、
+        // 背景 bc を全面に敷いた不透明バッファに描く（BBox 外も bc の輝度になる）。
+        // Alpha は透明バッファに描いてアルファチャネルを被覆率とする。
+        let mut off = if is_luminosity {
+            let mut p = Pixmap::new(width, height);
+            p.fill([bc_u8, bc_u8, bc_u8]);
+            p
+        } else {
+            Pixmap::new_transparent(width, height)
+        };
+
+        // BBox でクリップするための被覆マスク（BBox 外を確実に既定値へ）。
+        let bbox_mask = self.form_bbox_mask(&g_stream.dict, &ctm, width, height);
+
+        // グループ内容を独立した状態で描画する。既存の透明グループ機構
+        // （offscreens）を流用: off を push して中身を蓄積する。
+        {
+            // /Matrix を CTM に合成した実効 CTM。
+            let form_ctm = match self.doc.dict_get(&g_stream.dict, "Matrix") {
+                Some(Object::Array(m)) => {
+                    let nums: Vec<f64> = m
+                        .iter()
+                        .filter_map(|o| self.doc.resolve(o).as_number().ok())
+                        .collect();
+                    matrix_from_slice(&nums)
+                        .map(|fm| fm.then(&ctm))
+                        .unwrap_or(ctm)
+                }
+                _ => ctm,
+            };
+
+            // Form 自身の /Resources、無ければ空辞書。
+            let form_res = match self.doc.dict_get(&g_stream.dict, "Resources") {
+                Some(Object::Dictionary(d)) => d.clone(),
+                _ => Dictionary::new(),
+            };
+
+            // 描画対象としてオフスクリーンを積む。
+            self.offscreens.push(off);
+            // 独立した初期状態（BBox クリップのみ）を積む。
+            let saved_len = self.stack.len();
+            let mut gstate = GraphicsState::new(form_ctm);
+            gstate.clip = bbox_mask;
+            self.stack.push(gstate);
+
+            let saved_path = std::mem::take(&mut self.path);
+            let saved_cur = self.current.take();
+            let saved_start = self.start.take();
+            let saved_pending = std::mem::replace(&mut self.pending_clip, PendingClip::None);
+            let saved_tm = self.text_matrix;
+            let saved_lm = self.line_matrix;
+
+            if self.depth < MAX_XOBJECT_DEPTH {
+                if let Ok(data) = self.doc.get_stream_data(&g_stream) {
+                    if let Ok(ops) = parse_content(&data) {
+                        self.depth += 1;
+                        for op in &ops {
+                            if self.check_cancel_throttled() {
+                                break;
+                            }
+                            self.exec(op, &form_res);
+                        }
+                        self.depth -= 1;
+                    }
+                }
+            }
+
+            self.path = saved_path;
+            self.current = saved_cur;
+            self.start = saved_start;
+            self.pending_clip = saved_pending;
+            self.text_matrix = saved_tm;
+            self.line_matrix = saved_lm;
+            self.stack.truncate(saved_len.max(1));
+            off = self.offscreens.pop()?;
+        }
+
+        // オフスクリーンから被覆率マスクを構築する。
+        let mut data: Vec<u8> = off
+            .data()
+            .chunks_exact(4)
+            .map(|px| {
+                if is_luminosity {
+                    // 合成後の RGB から輝度を計算（PDF の標準係数）。
+                    let luma = 0.3 * px[0] as f64 + 0.59 * px[1] as f64 + 0.11 * px[2] as f64;
+                    luma.clamp(0.0, 255.0) as u8
+                } else {
+                    // Alpha マスク: アルファチャネルをそのまま被覆率に。
+                    // BBox 外はオフスクリーンが透明（A=0）なので 0 になる。
+                    px[3]
+                }
+            })
+            .collect();
+
+        // /TR（転送関数）があれば 0–1 正規化して適用する。
+        // 入力は 8bit なので 256 エントリの LUT を先に構築する（性能対策）。
+        if let Some(f) = &tr {
+            let mut lut = [0u8; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let x = i as f64 / 255.0;
+                let out = f.eval(&[x]);
+                let y = out.first().copied().unwrap_or(x).clamp(0.0, 1.0);
+                *slot = (y * 255.0 + 0.5) as u8;
+            }
+            for v in data.iter_mut() {
+                *v = lut[*v as usize];
+            }
+        }
+
+        Some(Mask::from_coverage(width, height, data))
+    }
+
+    /// Form の `/BBox`（`/Matrix` 込み）を CTM で写像したデバイス空間の
+    /// 被覆マスクを返す。`/BBox` が無い・不正な場合は `None`（全面有効）。
+    fn form_bbox_mask(
+        &self,
+        form_dict: &Dictionary,
+        ctm: &Matrix,
+        width: u32,
+        height: u32,
+    ) -> Option<Mask> {
+        let form_ctm = match self.doc.dict_get(form_dict, "Matrix") {
+            Some(Object::Array(m)) => {
+                let nums: Vec<f64> = m
+                    .iter()
+                    .filter_map(|o| self.doc.resolve(o).as_number().ok())
+                    .collect();
+                matrix_from_slice(&nums)
+                    .map(|fm| fm.then(ctm))
+                    .unwrap_or(*ctm)
+            }
+            _ => *ctm,
+        };
+        let bb = match self.doc.dict_get(form_dict, "BBox") {
+            Some(Object::Array(a)) => {
+                let nums: Vec<f64> = a
+                    .iter()
+                    .filter_map(|o| self.doc.resolve(o).as_number().ok())
+                    .collect();
+                if nums.len() == 4 {
+                    [nums[0], nums[1], nums[2], nums[3]]
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let mut path = Path::new();
+        path.move_to(bb[0], bb[1]);
+        path.line_to(bb[2], bb[1]);
+        path.line_to(bb[2], bb[3]);
+        path.line_to(bb[0], bb[3]);
+        path.close();
+        let dev = path.transform(&form_ctm);
+        Some(Mask::from_path(&dev, FillRule::NonZero, width, height))
+    }
+
+    /// 現在のクリップとソフトマスクを交差した実効クリップを返す。
+    ///
+    /// どちらか一方だけなら複製し、両方あれば交差、両方なければ `None`。
+    /// 全描画経路（塗り・線・テキスト・画像・シェーディング）はこれを
+    /// クリップとして使うことで、ソフトマスクが一貫して掛かる。
+    fn effective_clip(&self, gs: &GraphicsState) -> Option<Mask> {
+        match (&gs.clip, &gs.soft_mask) {
+            (None, None) => None,
+            (Some(c), None) => Some(c.clone()),
+            (None, Some(m)) => Some(m.clone()),
+            (Some(c), Some(m)) => {
+                let mut r = c.clone();
+                r.intersect(m);
+                Some(r)
             }
         }
     }
@@ -902,10 +1172,14 @@ impl<'a> Renderer<'a> {
             _ => false,
         };
         // 透明グループの合成パラメータは Do 呼び出し時点の gs から取る
-        // （/ca・/BM は外側で `gs` に設定済み）。
+        // （/ca・/BM は外側で `gs` に設定済み）。クリップにはソフトマスク
+        // （ExtGState /SMask）も交差させ、グループ全体の合成に掛ける。
         let group_alpha = self.gs().fill_alpha;
         let group_mode = self.gs().blend_mode;
-        let group_clip = self.gs().clip.clone();
+        let group_clip = {
+            let gs = self.gs();
+            self.effective_clip(&gs)
+        };
 
         // q 相当の退避。
         let saved = self.gs();
@@ -922,6 +1196,9 @@ impl<'a> Renderer<'a> {
             self.gs_mut().stroke_alpha = 255;
             self.gs_mut().blend_mode = BlendMode::Normal;
             self.gs_mut().clip = None;
+            // ソフトマスクはグループの合成時（離脱時）に掛けるので、
+            // 内部では解除しておく（二重適用の防止。§11.6.6 の初期化に相当）。
+            self.gs_mut().soft_mask = None;
         }
 
         // /Matrix を CTM に合成。
@@ -1097,7 +1374,7 @@ impl<'a> Renderer<'a> {
             None => return,
         };
         let background = shading.background;
-        let clip = gs.clip.clone();
+        let clip = self.effective_clip(&gs);
         let subsamples = self.subsamples;
         let alpha = gs.fill_alpha;
         let mode = gs.blend_mode;
@@ -1148,7 +1425,7 @@ impl<'a> Renderer<'a> {
                     None => return,
                 };
                 let shading = &sp.shading;
-                let clip = gs.clip.clone();
+                let clip = self.effective_clip(gs);
                 let subsamples = self.subsamples;
                 fill_path_with_shader_blended(
                     self.target_mut(),
@@ -1184,7 +1461,7 @@ impl<'a> Renderer<'a> {
                     Some(m) => m,
                     None => return,
                 };
-                let clip = gs.clip.clone();
+                let clip = self.effective_clip(gs);
                 let subsamples = self.subsamples;
                 // タイル化:
                 //   pattern 空間内で (px, py) を [bx0, by0] 起点の周期 (xstep, ystep) で
@@ -1438,6 +1715,8 @@ impl<'a> Renderer<'a> {
     /// 画像 XObject（`Do` の Subtype=Image）を描画する。
     fn draw_image_xobject(&mut self, dict: &Dictionary, raw: &[u8], resources: &Dictionary) {
         let gs = self.gs();
+        // クリップ ∩ ソフトマスク（画像描画にも一貫して掛ける）。
+        let eff_clip = self.effective_clip(&gs);
         let cancel = self.cancel.clone();
         let cancel_ref = cancel.as_deref();
         let img = match super::image::decode_image(self.doc, dict, raw, resources, cancel_ref) {
@@ -1449,7 +1728,7 @@ impl<'a> Renderer<'a> {
             self.target_mut(),
             &img,
             &gs.ctm,
-            gs.clip.as_ref(),
+            eff_clip.as_ref(),
             gs.fill_alpha,
             gs.fill_color,
             bilinear_allowed,
@@ -1643,6 +1922,8 @@ impl<'a> Renderer<'a> {
         let mode = gs.render_mode;
         let do_fill = matches!(mode, 0 | 2 | 4 | 6);
         let do_stroke = matches!(mode, 1 | 2 | 5 | 6);
+        // クリップ ∩ ソフトマスク（グリフ描画にも一貫して掛ける）。
+        let eff_clip = self.effective_clip(gs);
 
         if do_fill {
             let subsamples = self.subsamples;
@@ -1652,7 +1933,7 @@ impl<'a> Renderer<'a> {
                 FillRule::NonZero,
                 gs.fill_color,
                 gs.fill_alpha,
-                gs.clip.as_ref(),
+                eff_clip.as_ref(),
                 subsamples,
                 gs.blend_mode,
             );
@@ -1680,7 +1961,7 @@ impl<'a> Renderer<'a> {
                 FillRule::NonZero,
                 gs.stroke_color,
                 gs.stroke_alpha,
-                gs.clip.as_ref(),
+                eff_clip.as_ref(),
                 subsamples,
                 gs.blend_mode,
             );
@@ -2536,5 +2817,294 @@ mod tests {
             "透明グループが真っ黒すぎる: {:?}",
             group_px
         );
+    }
+
+    // --- ExtGState /SMask（ソフトマスク） ------------------------------------
+
+    /// SMask 用の透明グループ Form（BBox [0 0 20 20]）を作る。
+    /// `content_ops` がグループの中身。
+    fn smask_group_form(content_ops: &[Operation]) -> crate::object::Stream {
+        use crate::content::write_content;
+        let bytes = write_content(content_ops);
+        let mut d = crate::object::Dictionary::new();
+        d.set("Subtype", Object::name("Form"));
+        d.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(20.0),
+                Object::Real(20.0),
+            ]),
+        );
+        let mut group = crate::object::Dictionary::new();
+        group.set("S", Object::name("Transparency"));
+        d.set("Group", Object::Dictionary(group));
+        crate::object::Stream::new(d, bytes)
+    }
+
+    /// SMask 辞書（S 名 + G）を ExtGState 名 `G1` としてリソース化する。
+    fn smask_resources(smask: crate::object::Dictionary) -> Dictionary {
+        let mut g1 = crate::object::Dictionary::new();
+        g1.set("SMask", Object::Dictionary(smask));
+        let mut ext = crate::object::Dictionary::new();
+        ext.set("G1", Object::Dictionary(g1));
+        let mut resources = crate::object::Dictionary::new();
+        resources.set("ExtGState", Object::Dictionary(ext));
+        resources
+    }
+
+    /// Luminosity マスク: 左半分に白を描いたグループ →
+    /// 左半分は塗りが通り、右半分（/BC 黒 = 輝度 0）は遮られる。
+    #[test]
+    fn smask_luminosity_passes_white_blocks_black() {
+        // グループ: 左半分 (0,0)-(10,20) を白で塗る。
+        let group = smask_group_form(&[
+            op("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 左（マスク白 = 通す）: 赤。右（マスク黒 = 遮る）: 白のまま。
+        assert_eq!(pm.pixel(5, 10), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 255, 255]));
+    }
+
+    /// Alpha マスク: 左半分に不透明を描いたグループ →
+    /// 左半分は通り、右半分（α=0）は遮られる。色は輝度に関与しない。
+    #[test]
+    fn smask_alpha_uses_opacity_not_color() {
+        // グループ: 左半分を「黒」で塗る（Alpha マスクでは色は無関係）。
+        let group = smask_group_form(&[
+            op("rg", vec![0.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Alpha"));
+        smask.set("G", Object::Stream(group));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 黒で塗ったのに左は通る（α=1）。右は α=0 で遮られる。
+        assert_eq!(pm.pixel(5, 10), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 255, 255]));
+    }
+
+    /// /SMask /None でマスクが解除される。
+    #[test]
+    fn smask_none_clears_mask() {
+        let group = smask_group_form(&[
+            op("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        let mut resources = smask_resources(smask);
+        // G2: /SMask /None（解除用）。
+        if let Some(Object::Dictionary(ext)) = resources.get_mut("ExtGState") {
+            let mut g2 = crate::object::Dictionary::new();
+            g2.set("SMask", Object::name("None"));
+            ext.set("G2", Object::Dictionary(g2));
+        }
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]), // マスク設定
+            op("gs", vec![Object::name("G2")]), // /None で解除
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // マスク解除済みなので全面赤。
+        assert_eq!(pm.pixel(5, 10), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 0, 0]));
+    }
+
+    /// q/Q でソフトマスクが退避・復元される（q 内で設定した SMask は Q で消える）。
+    #[test]
+    fn smask_saved_and_restored_by_q() {
+        let group = smask_group_form(&[
+            op("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("q", vec![]),
+            op("gs", vec![Object::name("G1")]),
+            // q の中: マスクが効く（右半分は塗れない）。
+            op("rg", vec![0.0.into(), 0.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+            op("Q", vec![]),
+            // Q の後: マスクは復元されて無し → 全面に赤が塗れる。
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![10.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 左は q 内の青が残る。右は Q 後の赤（マスク解除済み）。
+        assert_eq!(pm.pixel(5, 10), Some([0, 0, 255]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 0, 0]));
+    }
+
+    /// /TR 反転関数（Type 2、f(x) = 1 − x）で白黒が逆転する。
+    #[test]
+    fn smask_tr_inverts_mask() {
+        let group = smask_group_form(&[
+            op("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        // TR: Type 2 指数補間で C0=[1], C1=[0] → f(x) = 1 − x。
+        let mut tr = crate::object::Dictionary::new();
+        tr.set("FunctionType", Object::Integer(2));
+        tr.set(
+            "Domain",
+            Object::Array(vec![Object::Real(0.0), Object::Real(1.0)]),
+        );
+        tr.set("N", Object::Integer(1));
+        tr.set("C0", Object::Array(vec![Object::Real(1.0)]));
+        tr.set("C1", Object::Array(vec![Object::Real(0.0)]));
+
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        smask.set("TR", Object::Dictionary(tr));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 反転: 白を描いた左が遮られ、/BC 黒の右が通る。
+        assert_eq!(pm.pixel(5, 10), Some([255, 255, 255]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 0, 0]));
+    }
+
+    /// /BC（背景色）で BBox 外・未描画部の輝度が変わる（白背景なら全部通る）。
+    #[test]
+    fn smask_bc_white_passes_everywhere() {
+        // グループの中身は空（何も描かない）。
+        let group = smask_group_form(&[]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        smask.set("BC", Object::Array(vec![Object::Real(1.0)]));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 背景白（輝度 1）なので全面通る。
+        assert_eq!(pm.pixel(5, 10), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 0, 0]));
+    }
+
+    /// 不正な /SMask 辞書（/G 欠落）は無視され、通常どおり塗られる。
+    #[test]
+    fn smask_missing_g_is_ignored() {
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        // /G が無い。
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // マスク無しとして全面赤。
+        assert_eq!(pm.pixel(5, 10), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 10), Some([255, 0, 0]));
+    }
+
+    /// クリップ（W n）とソフトマスクが交差して効く。
+    /// クリップ = 下半分、マスク = 左半分 → 左下の 1/4 だけ塗られる。
+    #[test]
+    fn smask_intersects_with_clip() {
+        let group = smask_group_form(&[
+            op("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            op("re", vec![0.into(), 0.into(), 10.into(), 20.into()]),
+            op("f", vec![]),
+        ]);
+        let mut smask = crate::object::Dictionary::new();
+        smask.set("S", Object::name("Luminosity"));
+        smask.set("G", Object::Stream(group));
+        let resources = smask_resources(smask);
+
+        let doc = Document::new();
+        let mut pm = Pixmap::new(20, 20);
+        let mut r = Renderer::new(&doc, &mut pm, Matrix::identity());
+        let ops = vec![
+            // クリップ: y 0–10 の下半分（恒等 CTM なのでデバイス y 0–10）。
+            op("re", vec![0.into(), 0.into(), 20.into(), 10.into()]),
+            op("W", vec![]),
+            op("n", vec![]),
+            op("gs", vec![Object::name("G1")]),
+            op("rg", vec![1.0.into(), 0.0.into(), 0.0.into()]),
+            op("re", vec![0.into(), 0.into(), 20.into(), 20.into()]),
+            op("f", vec![]),
+        ];
+        r.run(&ops, &resources);
+        // 左下（クリップ内 ∩ マスク内）だけ赤。
+        assert_eq!(pm.pixel(5, 5), Some([255, 0, 0]));
+        assert_eq!(pm.pixel(15, 5), Some([255, 255, 255])); // マスク外
+        assert_eq!(pm.pixel(5, 15), Some([255, 255, 255])); // クリップ外
+        assert_eq!(pm.pixel(15, 15), Some([255, 255, 255]));
     }
 }

@@ -15,7 +15,8 @@
 //! | /ImageMask | 1bpc ステンシル（塗り色で塗る） |
 //! | /SMask | 別画像（DeviceGray）をアルファチャネルにする。サイズ違いは最近傍リサンプル |
 //! | /Filter | Flate/LZW/ASCII85/ASCIIHex/RunLength/CCITTFax/JBIG2 + 末尾 DCTDecode（JPEG。baseline/progressive） |
-//! | /Mask（ステンシル・カラーキー） | **非対応**（無視して不透明に描く） |
+//! | /Mask（ステンシル） | ストリーム参照（`/ImageMask` 画像）でベース画像を抜く。サイズ違いは最近傍リサンプル。`/Decode [1 0]` で極性反転 |
+//! | /Mask（カラーキー） | 整数配列 `[min1 max1 ...]`（/Decode 適用前の生サンプル範囲）に全成分が入るピクセルを透明化 |
 //! | JPXDecode | **非対応**（描画せず読み飛ばす） |
 //!
 //! ## サンプリングと境界
@@ -246,7 +247,12 @@ pub(crate) fn decode_image(
     };
 
     // SMask（ソフトマスク）をアルファチャネルへ反映する。
-    apply_smask(doc, dict, resources, &mut img, cancel);
+    // /SMask が存在する場合は仕様どおり /Mask より優先し、/Mask は無視する。
+    if dict.get("SMask").is_some() {
+        apply_smask(doc, dict, resources, &mut img, cancel);
+    } else {
+        apply_mask(doc, dict, raw, resources, &params, &mut img, cancel);
+    }
 
     if is_cancelled(cancel) {
         return None;
@@ -271,16 +277,40 @@ fn decode_image_mask(
     {
         return None;
     }
+    let stencil = decode_stencil_bits(doc, dict, raw, width, height, filters, cancel)?;
+
+    Some(DecodedImage {
+        width,
+        height,
+        pixels: Vec::new(),
+        stencil: Some(stencil),
+        force_nearest: true,
+    })
+}
+
+/// 1bpc の ImageMask ビット列を「塗る/透明」のブール列へ展開する共通部。
+///
+/// `/Decode` のデフォルトは `[0 1]` で、サンプル 0 が「塗る（true）」・1 が
+/// 「透明（false）」。`/Decode [1 0]` が指定されると極性が反転する。
+/// [`decode_image_mask`]（ImageMask 本体）と [`apply_mask`]（ステンシル
+/// `/Mask`）の双方から使う。フィルタ剥がしに失敗したら `None`。
+fn decode_stencil_bits(
+    doc: &Document,
+    dict: &Dictionary,
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    filters: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<bool>> {
     let data = strip_filters(doc, dict, raw, filters)?;
 
-    // /Decode のデフォルトは [0 1]。0 のサンプルを塗り、1 を透明とする。
-    // /Decode [1 0] が指定されると反転（1 を塗り、0 を透明）。
-    let decode = parse_decode(dict, &ColorSpace::DeviceGray, 1);
     // decode[0] = (lo, hi)。lo > hi（= [1 0]）なら反転。
+    let decode = parse_decode(dict, &ColorSpace::DeviceGray, 1);
     let invert = decode.first().map(|&(lo, hi)| lo > hi).unwrap_or(false);
 
     let row_bytes = (width as usize).div_ceil(8);
-    let mut stencil = vec![false; (width as usize) * (height as usize)];
+    let mut stencil = vec![false; (width as usize).checked_mul(height as usize)?];
     for y in 0..height as usize {
         if is_cancelled(cancel) {
             return None;
@@ -296,14 +326,7 @@ fn decode_image_mask(
             }
         }
     }
-
-    Some(DecodedImage {
-        width,
-        height,
-        pixels: Vec::new(),
-        stencil: Some(stencil),
-        force_nearest: true,
-    })
+    Some(stencil)
 }
 
 /// DCTDecode（JPEG）画像をデコードする。手前のフィルタを剥がしてから
@@ -513,7 +536,8 @@ impl<'a> BitReader<'a> {
 ///
 /// SMask は DeviceGray 画像で、各サンプルがアルファ（0=透明〜255=不透明）。
 /// 本体とサイズが異なる場合は最近傍でリサンプルする。/Mask（ステンシル・
-/// カラーキー）は今回スコープ外のため無視する。
+/// カラーキー）は [`apply_mask`] が別途扱う（/SMask 優先のため両立時は本関数
+/// のみ呼ばれる）。
 fn apply_smask(
     doc: &Document,
     dict: &Dictionary,
@@ -565,6 +589,211 @@ fn apply_smask(
             if let Some(px) = img.pixels.get_mut(o..o + 4) {
                 // 既存アルファ（通常 255）と乗算。
                 px[3] = ((px[3] as u32 * a as u32 + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// `/Mask`（ステンシルマスク・カラーキーマスク）を本体画像へ適用する。
+///
+/// PDF 32000-1 §8.9.6.4 / §8.9.6.5。`/SMask` が無い場合にのみ呼ばれる。
+/// - `/Mask` がストリーム参照なら**ステンシルマスク**: 参照先は `/ImageMask
+///   true` の画像で、マスクが「マスクする（描かない）」を示す位置のベース
+///   ピクセルを透明にする。サイズが違えば最近傍リサンプルする。
+/// - `/Mask` が整数配列なら**カラーキーマスク**: `[min1 max1 min2 max2 ...]`
+///   （成分ごと 2 個、**/Decode 適用前の生サンプル値**の範囲）で、全成分が
+///   範囲内のピクセルを透明にする。
+///
+/// 不正な `/Mask`（参照先が無い・ImageMask でない・成分数不一致・要素数が
+/// 奇数など）は耐故障性のため無視し、不透明のまま描く。
+fn apply_mask(
+    doc: &Document,
+    dict: &Dictionary,
+    raw: &[u8],
+    resources: &Dictionary,
+    params: &ImageParams,
+    img: &mut DecodedImage,
+    cancel: Option<&AtomicBool>,
+) {
+    let mask_obj = match dict.get("Mask") {
+        Some(o) => doc.resolve(o).clone(),
+        None => return,
+    };
+    match mask_obj {
+        Object::Stream(s) => apply_stencil_mask(doc, resources, &s, img, cancel),
+        Object::Array(a) => apply_color_key_mask(doc, dict, raw, params, &a, img, cancel),
+        _ => {} // 未対応の型は無視（不透明のまま）。
+    }
+}
+
+/// ステンシル `/Mask`（§8.9.6.4）を適用する。
+///
+/// 参照先ストリームを `/ImageMask` として展開し、「マスクする（stencil の
+/// bool が false = 透明扱い、すなわち塗らない位置）」を示すマスクピクセルの
+/// 位置でベース画像のアルファを 0 にする。サイズ違いは最近傍リサンプル。
+fn apply_stencil_mask(
+    doc: &Document,
+    resources: &Dictionary,
+    mask_stream: &crate::object::Stream,
+    img: &mut DecodedImage,
+    cancel: Option<&AtomicBool>,
+) {
+    let mdict = &mask_stream.dict;
+    // /ImageMask true でなければステンシルマスクとして無効。無視する。
+    if !dict_bool(mdict, &["ImageMask", "IM"]).unwrap_or(false) {
+        return;
+    }
+    let mw = match dict_int(mdict, &["Width", "W"]) {
+        Some(v) if v > 0 => v as u32,
+        _ => return,
+    };
+    let mh = match dict_int(mdict, &["Height", "H"]) {
+        Some(v) if v > 0 => v as u32,
+        _ => return,
+    };
+    if (mw as u64)
+        .checked_mul(mh as u64)
+        .map(|p| p > MAX_PIXELS)
+        .unwrap_or(true)
+    {
+        return;
+    }
+
+    // マスク画像のステンシルビットを展開する。ステンシルの bool は
+    // 「塗る（可視）= true」を表すので、false のマスクピクセルが
+    // 「マスクする（ベースを抜く）」に対応する。
+    let filters = filter_names(doc, mdict);
+    if filters
+        .iter()
+        .any(|f| matches!(f.as_str(), "DCTDecode" | "DCT"))
+    {
+        return; // ステンシルに DCT は無い。
+    }
+    let stencil = match decode_stencil_bits(doc, mdict, &mask_stream.data, mw, mh, &filters, cancel)
+    {
+        Some(s) => s,
+        None => return,
+    };
+    let _ = resources; // マスク画像は色空間を持たないためリソースは未使用。
+
+    let iw = img.width as usize;
+    let ih = img.height as usize;
+    for y in 0..ih {
+        if is_cancelled(cancel) {
+            return;
+        }
+        for x in 0..iw {
+            // 本体ピクセル (x,y) に対応するマスクテクセル（最近傍）。
+            let u = (x as f64 + 0.5) / iw as f64;
+            let v = (y as f64 + 0.5) / ih as f64;
+            let mx = ((u * mw as f64).floor() as i64).clamp(0, mw as i64 - 1) as usize;
+            let my = ((v * mh as f64).floor() as i64).clamp(0, mh as i64 - 1) as usize;
+            // paint == false なら「マスクする」→ ベースを透明化。
+            let paint = stencil.get(my * mw as usize + mx).copied().unwrap_or(true);
+            if !paint {
+                let o = (y * iw + x) * 4;
+                if let Some(px) = img.pixels.get_mut(o..o + 4) {
+                    px[3] = 0;
+                }
+            }
+        }
+    }
+}
+
+/// カラーキー `/Mask`（§8.9.6.5）を適用する。
+///
+/// `ranges` は `[min1 max1 min2 max2 ...]`（成分ごと 2 個）。本体画像の生
+/// サンプル（/Decode 適用前）を再走査し、全成分が対応する範囲に入るピクセル
+/// を透明にする。ImageMask 画像には適用しない（呼び出し前に SMask/Mask 分岐で
+/// 通常画像のみが到達する）。DCT は生サンプルの取り出しが異なるため対象外。
+fn apply_color_key_mask(
+    doc: &Document,
+    dict: &Dictionary,
+    raw: &[u8],
+    params: &ImageParams,
+    ranges: &[Object],
+    img: &mut DecodedImage,
+    cancel: Option<&AtomicBool>,
+) {
+    let n = params.color_space.n_components();
+    if n == 0 {
+        return;
+    }
+    // 成分ごと 2 個、ちょうど 2n 個でなければ不正として無視。
+    let nums: Vec<i64> = ranges
+        .iter()
+        .filter_map(|o| doc.resolve(o).as_int().ok())
+        .collect();
+    if nums.len() != n.checked_mul(2).unwrap_or(0) {
+        return;
+    }
+    let mut key: Vec<(u32, u32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let lo = nums.get(i * 2).copied().unwrap_or(0);
+        let hi = nums.get(i * 2 + 1).copied().unwrap_or(0);
+        // 負値・逆順は耐故障的に丸める。
+        let lo = lo.max(0) as u32;
+        let hi = hi.max(0) as u32;
+        key.push((lo.min(hi), lo.max(hi)));
+    }
+
+    // 生サンプルを再走査するため本体データを剥がす。DCT が混ざると剥がせず
+    // None になるので、その場合は諦めて不透明のまま返す。
+    let filters = filter_names(doc, dict);
+    if filters
+        .iter()
+        .any(|f| matches!(f.as_str(), "DCTDecode" | "DCT"))
+    {
+        return;
+    }
+    let data = match strip_filters(doc, dict, raw, &filters) {
+        Some(d) => d,
+        None => return,
+    };
+
+    let bpc = params.bpc;
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+        return;
+    }
+    let width = params.width as usize;
+    let height = params.height as usize;
+    let row_bits = match width
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(bpc as usize))
+    {
+        Some(v) => v,
+        None => return,
+    };
+    let row_bytes = row_bits.div_ceil(8);
+
+    let iw = img.width as usize;
+    let ih = img.height as usize;
+    // params と実際のデコード結果のサイズは通常一致するが、念のため
+    // 小さい方までしか走査しない。
+    let scan_w = width.min(iw);
+    let scan_h = height.min(ih);
+    for y in 0..scan_h {
+        if is_cancelled(cancel) {
+            return;
+        }
+        let row_off = match y.checked_mul(row_bytes) {
+            Some(v) => v,
+            None => break,
+        };
+        let mut reader = BitReader::new(&data, row_off, bpc);
+        for x in 0..width {
+            let mut masked = true;
+            for &(lo, hi) in &key {
+                let v = reader.next();
+                if v < lo || v > hi {
+                    masked = false;
+                }
+            }
+            if masked && x < scan_w {
+                let o = (y * iw + x) * 4;
+                if let Some(px) = img.pixels.get_mut(o..o + 4) {
+                    px[3] = 0;
+                }
             }
         }
     }
@@ -1062,6 +1291,199 @@ mod tests {
         dict.set("BitsPerComponent", Object::Integer(8));
         dict.set("ColorSpace", Object::name("DeviceGray"));
         assert!(decode_image(&doc, &dict, &[], &Dictionary::new(), None).is_none());
+    }
+
+    /// ステンシル /Mask: マスク画像のビットでベース画像を抜く。
+    #[test]
+    fn stencil_mask_punches_alpha() {
+        use crate::object::Stream;
+        let doc = doc();
+        // マスク: 2x1 ImageMask。/Decode 既定 [0 1] では bit0=塗る/可視、
+        // bit1=透明。ステンシル /Mask としては「透明（false）」が「抜く」。
+        // ビット列 0b01 → px0=可視, px1=抜く。
+        let mut m_dict = Dictionary::new();
+        m_dict.set("Width", Object::Integer(2));
+        m_dict.set("Height", Object::Integer(1));
+        m_dict.set("ImageMask", Object::Boolean(true));
+        let mask = Stream::new(m_dict, vec![0b0100_0000u8]);
+
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(2));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        dict.set("Mask", Object::Stream(mask));
+        let raw = vec![255u8, 0, 0, 0, 255, 0];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        // px0 は可視（α255）、px1 は抜かれる（α0）。
+        assert_eq!(img.texel(0, 0).1, 255);
+        assert_eq!(img.texel(1, 0).1, 0);
+        // 色は保持される。
+        assert_eq!(img.texel(0, 0).0, [255, 0, 0]);
+    }
+
+    /// ステンシル /Mask の /Decode [1 0] 反転で抜く位置が入れ替わる。
+    #[test]
+    fn stencil_mask_decode_inverted() {
+        use crate::object::Stream;
+        let doc = doc();
+        let mut m_dict = Dictionary::new();
+        m_dict.set("Width", Object::Integer(2));
+        m_dict.set("Height", Object::Integer(1));
+        m_dict.set("ImageMask", Object::Boolean(true));
+        m_dict.set(
+            "Decode",
+            Object::Array(vec![Object::Real(1.0), Object::Real(0.0)]),
+        );
+        let mask = Stream::new(m_dict, vec![0b0100_0000u8]);
+
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(2));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        dict.set("Mask", Object::Stream(mask));
+        let raw = vec![255u8, 0, 0, 0, 255, 0];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        // 反転: bit0→抜く, bit1→可視。
+        assert_eq!(img.texel(0, 0).1, 0);
+        assert_eq!(img.texel(1, 0).1, 255);
+    }
+
+    /// ステンシル /Mask のサイズ違いは最近傍リサンプルされる。
+    #[test]
+    fn stencil_mask_resampled() {
+        use crate::object::Stream;
+        let doc = doc();
+        // マスク 1x1（可視 1 ビット = 塗る）→ 全ピクセル可視。
+        let mut m_dict = Dictionary::new();
+        m_dict.set("Width", Object::Integer(1));
+        m_dict.set("Height", Object::Integer(1));
+        m_dict.set("ImageMask", Object::Boolean(true));
+        // bit0=0 → 可視。
+        let mask = Stream::new(m_dict, vec![0b0000_0000u8]);
+
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(2));
+        dict.set("Height", Object::Integer(2));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceGray"));
+        dict.set("Mask", Object::Stream(mask));
+        let raw = vec![10u8, 20, 30, 40];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(img.texel(x, y).1, 255, "全ピクセル可視のはず");
+            }
+        }
+    }
+
+    /// カラーキー /Mask: 指定範囲の生サンプル色が透明化される。
+    #[test]
+    fn color_key_mask_punches_color() {
+        let doc = doc();
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(3));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        // 赤(255,0,0), 緑(0,255,0), 青(0,0,255)。赤をキーで抜く。
+        dict.set(
+            "Mask",
+            Object::Array(vec![
+                Object::Integer(250),
+                Object::Integer(255), // R ∈ [250,255]
+                Object::Integer(0),
+                Object::Integer(5), // G ∈ [0,5]
+                Object::Integer(0),
+                Object::Integer(5), // B ∈ [0,5]
+            ]),
+        );
+        let raw = vec![255u8, 0, 0, 0, 255, 0, 0, 0, 255];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        assert_eq!(img.texel(0, 0).1, 0, "赤は抜かれる");
+        assert_eq!(img.texel(1, 0).1, 255, "緑は残る");
+        assert_eq!(img.texel(2, 0).1, 255, "青は残る");
+    }
+
+    /// カラーキー /Mask の要素数が成分数×2 でなければ無視（不透明のまま）。
+    #[test]
+    fn color_key_mask_bad_count_ignored() {
+        let doc = doc();
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(1));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        // RGB は 6 個必要だが 2 個しかない → 無視。
+        dict.set(
+            "Mask",
+            Object::Array(vec![Object::Integer(0), Object::Integer(255)]),
+        );
+        let raw = vec![255u8, 0, 0];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        assert_eq!(img.texel(0, 0).1, 255, "不正配列は無視され不透明");
+    }
+
+    /// /SMask と /Mask が併存する場合は /SMask を優先し /Mask は無視する。
+    #[test]
+    fn smask_takes_priority_over_mask() {
+        use crate::object::Stream;
+        let doc = doc();
+        // SMask: 1x1 グレー 128 → アルファ 128。
+        let mut sm_dict = Dictionary::new();
+        sm_dict.set("Width", Object::Integer(1));
+        sm_dict.set("Height", Object::Integer(1));
+        sm_dict.set("BitsPerComponent", Object::Integer(8));
+        sm_dict.set("ColorSpace", Object::name("DeviceGray"));
+        let smask = Stream::new(sm_dict, vec![128u8]);
+
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(1));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        dict.set("SMask", Object::Stream(smask));
+        // カラーキー /Mask で赤を抜くよう指定するが、SMask 優先で無視される。
+        dict.set(
+            "Mask",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(255),
+                Object::Integer(0),
+                Object::Integer(255),
+                Object::Integer(0),
+                Object::Integer(255),
+            ]),
+        );
+        let raw = vec![255u8, 0, 0];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        // /Mask が効いていれば α0 だが、SMask 優先なので α128。
+        assert_eq!(img.texel(0, 0).1, 128);
+    }
+
+    /// 壊れた /Mask（ImageMask でないストリーム参照）は無視して不透明描画。
+    #[test]
+    fn broken_stencil_mask_ignored() {
+        use crate::object::Stream;
+        let doc = doc();
+        // ImageMask フラグの無い普通のストリーム → ステンシルとして無効。
+        let mut m_dict = Dictionary::new();
+        m_dict.set("Width", Object::Integer(1));
+        m_dict.set("Height", Object::Integer(1));
+        m_dict.set("BitsPerComponent", Object::Integer(8));
+        m_dict.set("ColorSpace", Object::name("DeviceGray"));
+        let mask = Stream::new(m_dict, vec![0u8]);
+
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(1));
+        dict.set("Height", Object::Integer(1));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("ColorSpace", Object::name("DeviceRGB"));
+        dict.set("Mask", Object::Stream(mask));
+        let raw = vec![255u8, 0, 0];
+        let img = decode_image(&doc, &dict, &raw, &Dictionary::new(), None).unwrap();
+        assert_eq!(img.texel(0, 0).1, 255, "不正ステンシルは無視され不透明");
     }
 
     /// 逆行列: 恒等は恒等、特異は None。
