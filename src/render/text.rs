@@ -25,8 +25,26 @@ use std::rc::Rc;
 
 use crate::document::Document;
 use crate::object::{Dictionary, Object};
+use crate::render::path::Matrix;
 use crate::text::{split_codes, WidthSource};
 use crate::truetype::{OutlineSegment, TrueTypeFont};
+
+/// Type3 フォント（`/Subtype /Type3`）1 つ分の描画情報（PDF §9.6.5）。
+///
+/// Type3 はグリフをフォントプログラムではなくコンテントストリーム
+/// （CharProc）で定義する。描画は [`crate::render::state`] 側が CharProc を
+/// 「FontMatrix × テキストレンダリング行列」の下で再帰実行して行う。
+pub(crate) struct Type3Data {
+    /// `/FontMatrix`（グリフ空間 → テキスト空間。既定 [0.001 0 0 0.001 0 0]）。
+    pub(crate) font_matrix: Matrix,
+    /// `/CharProcs`（グリフ名 → コンテントストリーム辞書）。
+    pub(crate) char_procs: Dictionary,
+    /// コード → グリフ名（`/Encoding` の `/Differences` から。256 エントリ）。
+    pub(crate) code_to_name: Vec<Option<String>>,
+    /// フォント辞書の `/Resources`。無ければ CharProc 実行時にページの
+    /// リソースへフォールバックする（`None`）。
+    pub(crate) resources: Option<Dictionary>,
+}
 
 /// フォント辞書 1 つ分の描画情報。
 pub(crate) struct RenderFont {
@@ -42,6 +60,8 @@ pub(crate) struct RenderFont {
     /// Type0 の `/CIDToGIDMap` ストリーム（2 バイト BE × CID で引く）。
     /// `Identity`・省略時は `None`（GID = CID）。
     cid_to_gid: Option<Vec<u8>>,
+    /// Type3 フォントの描画情報（`/Subtype /Type3` のときのみ `Some`）。
+    type3: Option<Type3Data>,
 }
 
 impl std::fmt::Debug for RenderFont {
@@ -63,7 +83,13 @@ impl RenderFont {
             widths,
             simple_gid: Vec::new(),
             cid_to_gid: None,
+            type3: None,
         }
+    }
+
+    /// Type3 フォントの描画情報。Type3 でなければ `None`。
+    pub(crate) fn type3(&self) -> Option<&Type3Data> {
+        self.type3.as_ref()
     }
 
     /// 表示文字列のバイト列をコード列へ分解する。
@@ -240,10 +266,91 @@ pub(crate) fn build_render_font(
     let two_byte = subtype == "Type0";
     let widths = WidthSource::from_font_dict(doc, font, two_byte);
 
-    if two_byte {
+    if subtype == "Type3" {
+        build_type3(doc, font, widths)
+    } else if two_byte {
         build_type0(doc, cache, font, widths, ref_id)
     } else {
         build_simple(doc, cache, font, widths)
+    }
+}
+
+/// Type3 フォント（`/Subtype /Type3`）の描画情報を作る。
+///
+/// フォントプログラムは持たず、`/FontMatrix`・`/CharProcs`・`/Encoding`
+/// （`/Differences`）・`/Resources` を [`Type3Data`] にまとめる。実際の
+/// グリフ描画は [`crate::render::state`] が CharProc を再帰実行して行う。
+fn build_type3(doc: &Document, font: &Dictionary, widths: WidthSource) -> RenderFont {
+    // /FontMatrix（既定は [0.001 0 0 0.001 0 0]）。
+    let font_matrix = match doc.dict_get(font, "FontMatrix") {
+        Some(Object::Array(m)) if m.len() == 6 => {
+            let n: Vec<f64> = m
+                .iter()
+                .map(|o| doc.resolve(o).as_number().unwrap_or(0.0))
+                .collect();
+            if n.iter().all(|v| v.is_finite()) {
+                Matrix {
+                    a: n[0],
+                    b: n[1],
+                    c: n[2],
+                    d: n[3],
+                    e: n[4],
+                    f: n[5],
+                }
+            } else {
+                default_font_matrix()
+            }
+        }
+        _ => default_font_matrix(),
+    };
+
+    // /CharProcs（グリフ名 → ストリーム辞書）。
+    let char_procs = doc
+        .dict_get(font, "CharProcs")
+        .and_then(|o| o.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+
+    // /Encoding の /Differences から コード → グリフ名（256 エントリ）。
+    let enc = doc.dict_get(font, "Encoding").cloned();
+    let (_base, differences) = parse_encoding(doc, &enc);
+    let mut code_to_name: Vec<Option<String>> = vec![None; 256];
+    for (code, name) in differences {
+        if let Some(slot) = code_to_name.get_mut(code as usize) {
+            *slot = Some(name);
+        }
+    }
+
+    // フォント辞書の /Resources（CharProc 実行時のリソース）。
+    let resources = doc
+        .dict_get(font, "Resources")
+        .and_then(|o| o.as_dict().ok())
+        .cloned();
+
+    RenderFont {
+        program: None,
+        two_byte: false,
+        widths,
+        simple_gid: Vec::new(),
+        cid_to_gid: None,
+        type3: Some(Type3Data {
+            font_matrix,
+            char_procs,
+            code_to_name,
+            resources,
+        }),
+    }
+}
+
+/// Type3 の既定 `/FontMatrix`（[0.001 0 0 0.001 0 0]）。
+fn default_font_matrix() -> Matrix {
+    Matrix {
+        a: 0.001,
+        b: 0.0,
+        c: 0.0,
+        d: 0.001,
+        e: 0.0,
+        f: 0.0,
     }
 }
 
@@ -280,6 +387,7 @@ fn build_type0(
                 widths,
                 simple_gid: Vec::new(),
                 cid_to_gid: None,
+                type3: None,
             };
         }
     };
@@ -299,6 +407,7 @@ fn build_type0(
         widths,
         simple_gid: Vec::new(),
         cid_to_gid,
+        type3: None,
     }
 }
 
@@ -356,6 +465,7 @@ fn build_simple(
         widths,
         simple_gid,
         cid_to_gid: None,
+        type3: None,
     }
 }
 

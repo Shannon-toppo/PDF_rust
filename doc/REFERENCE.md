@@ -526,7 +526,14 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   範囲）。サイズ違いは最近傍リサンプル。ステンシルは `/Decode [1 0]` で極性
   反転。`/SMask` 併存時は仕様どおり `/SMask` を優先。不正な `/Mask` は無視して
   不透明に描く
-- ❌ レンダリング: Type3 フォント、
+- ✅ Type3 フォント（`/Subtype /Type3`。PDF §9.6.5）— CharProc
+  （グリフのコンテントストリーム）を「FontMatrix × テキストレンダリング行列」の
+  下で Form XObject と同じ再帰機構で実行して描画する。`d0`（色付き）/ `d1`
+  （形状のみ。CharProc 内の色・画像演算を無視しテキスト塗り色で描く）に対応。
+  字送りは `/Widths`（グリフ空間）を FontMatrix で em 換算。CharProc の
+  リソースはフォント `/Resources`、無ければ呼び出し元へフォールバック。
+  簡略化: `d1` の bbox クリップは省略、`/Encoding` は `/Differences` のみ解釈
+- ❌ レンダリング:
   画像境界のアンチエイリアス、透明グループの `/I`（isolated）/`/K`（knockout）
   詳細フラグ（実装は isolated 相当のみ。ExtGState `/SMask` は上記のとおり対応済み）
 - ❌ 増分更新での保存（電子署名は保存すると無効になる）

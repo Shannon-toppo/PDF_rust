@@ -202,6 +202,12 @@ pub struct Renderer<'a> {
     subsamples: u32,
     /// 画像の双線形補間を許可するか（Fast では最近傍に落とす）。
     bilinear_allowed: bool,
+    /// Type3 の `d1`（形状のみグリフ）実行中か。
+    ///
+    /// `true` のあいだ CharProc 内の色・画像関連の演算子を無視する（§9.6.5.3）。
+    /// グリフはテキスト状態の塗り色で描かれる。CharProc の再帰実行の前後で
+    /// 退避・復元する。
+    type3_color_locked: bool,
 }
 
 impl<'a> Renderer<'a> {
@@ -231,6 +237,7 @@ impl<'a> Renderer<'a> {
             op_counter: 0,
             subsamples: SUBSAMPLES_NORMAL,
             bilinear_allowed: true,
+            type3_color_locked: false,
         }
     }
 
@@ -353,7 +360,14 @@ impl<'a> Renderer<'a> {
     /// 演算 1 つを実行する。
     fn exec(&mut self, op: &Operation, resources: &Dictionary) {
         let args = &op.operands;
-        match op.operator.as_str() {
+        let operator = op.operator.as_str();
+        // Type3 の `d1`（形状のみグリフ）実行中は、CharProc 内の色・画像
+        // 関連演算子を無視する（§9.6.5.3）。グリフはテキスト状態の塗り色で
+        // 描かれるため、色設定・画像・シェーディングは効かせない。
+        if self.type3_color_locked && is_color_or_image_op(operator) {
+            return;
+        }
+        match operator {
             // --- グラフィックス状態 ---
             "q" => {
                 let cur = self.gs();
@@ -626,13 +640,13 @@ impl<'a> Renderer<'a> {
             // --- テキスト表示 ---
             "Tj" => {
                 if let Some(bytes) = args.first().and_then(|o| o.as_string().ok()) {
-                    self.show_text(bytes);
+                    self.show_text(bytes, resources);
                 }
             }
             "'" => {
                 self.op_tstar();
                 if let Some(bytes) = args.first().and_then(|o| o.as_string().ok()) {
-                    self.show_text(bytes);
+                    self.show_text(bytes, resources);
                 }
             }
             "\"" => {
@@ -645,10 +659,10 @@ impl<'a> Renderer<'a> {
                 }
                 self.op_tstar();
                 if let Some(bytes) = args.get(2).and_then(|o| o.as_string().ok()) {
-                    self.show_text(bytes);
+                    self.show_text(bytes, resources);
                 }
             }
-            "TJ" => self.op_tj(args),
+            "TJ" => self.op_tj(args, resources),
 
             // --- XObject ---
             "Do" => self.do_xobject(args, resources),
@@ -658,6 +672,17 @@ impl<'a> Renderer<'a> {
             // （content.rs の parse_inline_image が生成）。同じデコード・描画
             // パスへ流す。
             "BI" => self.do_inline_image(args, resources),
+
+            // --- Type3 グリフ記述（§9.6.5.3）---
+            // d0: 色付きグリフ（CharProc 内の色演算が有効）。字送り幅は
+            // /Widths を使うのでオペランドは読み飛ばす。
+            "d0" => {}
+            // d1: 形状のみグリフ。以後この CharProc 内の色・画像演算を無視し、
+            // テキスト状態の塗り色で描く。bbox（llx lly urx ury）による
+            // クリップは省略する（描画結果は d1 の bbox 内に収まる想定）。
+            "d1" => {
+                self.type3_color_locked = true;
+            }
 
             // --- 無視する演算子（マーク内容・互換など）---
             // マーク内容・互換は描画に影響しないので何もしない（耐故障性方針）。
@@ -1841,14 +1866,14 @@ impl<'a> Renderer<'a> {
     }
 
     /// `TJ`（配列表示）。数値は字送り調整、文字列は表示。
-    fn op_tj(&mut self, args: &[Object]) {
+    fn op_tj(&mut self, args: &[Object], resources: &Dictionary) {
         let items = match args.first() {
             Some(Object::Array(a)) => a.clone(),
             _ => return,
         };
         for item in &items {
             match item {
-                Object::String(bytes, _) => self.show_text(bytes),
+                Object::String(bytes, _) => self.show_text(bytes, resources),
                 Object::Integer(_) | Object::Real(_) => {
                     let adj = item.as_number().unwrap_or(0.0);
                     // tx = -adj/1000 · Tfs · Tz/100 を Tm に前置合成。
@@ -1862,7 +1887,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// 文字列 1 つ分を表示する（コードごとにグリフ描画 + 字送り）。
-    fn show_text(&mut self, bytes: &[u8]) {
+    fn show_text(&mut self, bytes: &[u8], resources: &Dictionary) {
         let gs = self.gs();
         let font = match &gs.font {
             Some(f) => f.clone(),
@@ -1877,7 +1902,11 @@ impl<'a> Renderer<'a> {
             }
             // グリフ描画（render_mode 3 = 不可視は描かない）。
             if gs.render_mode != 3 && gs.render_mode != 7 {
-                self.draw_glyph(&font, code, &gs);
+                if font.type3().is_some() {
+                    self.draw_type3_glyph(&font, code, &gs, resources);
+                } else {
+                    self.draw_glyph(&font, code, &gs);
+                }
             }
 
             // 字送り: tx = (w0/1000·Tfs + Tc + (code==32 かつ 1 バイトなら Tw)) · Tz/100。
@@ -1967,6 +1996,138 @@ impl<'a> Renderer<'a> {
             );
         }
     }
+
+    /// Type3 フォントの 1 グリフを描画する（§9.6.5）。
+    ///
+    /// `code_to_name`（`/Encoding` の `/Differences`）でコード → グリフ名を求め、
+    /// `/CharProcs` の該当ストリームを「FontMatrix × テキストレンダリング行列
+    /// （フォントサイズ・Th・Trise・Tm・CTM 合成）」の下でコンテントストリーム
+    /// として再帰実行する。CharProc 実行のリソースはフォントの `/Resources`、
+    /// 無ければ呼び出し元（ページ／Form）のリソースへフォールバックする。
+    ///
+    /// 再帰深さは既存の [`MAX_XOBJECT_DEPTH`] ガードに乗せる（CharProc から
+    /// さらに Type3 テキストや XObject を呼べるため）。CharProc の欠落・
+    /// 解決不能は「何も描かず継続」で吸収する（字送りは呼び出し側で進む）。
+    fn draw_type3_glyph(
+        &mut self,
+        font: &RenderFont,
+        code: u32,
+        gs: &GraphicsState,
+        page_resources: &Dictionary,
+    ) {
+        if self.depth >= MAX_XOBJECT_DEPTH {
+            return; // 循環・過深防止。
+        }
+        let t3 = match font.type3() {
+            Some(t) => t,
+            None => return,
+        };
+        // コード → グリフ名 → CharProc ストリーム。
+        let name = match t3.code_to_name.get(code as usize).and_then(|n| n.as_ref()) {
+            Some(n) => n.clone(),
+            None => return, // エンコーディング未定義のコードは描かない。
+        };
+        let proc_stream = match self.doc.dict_get(&t3.char_procs, &name) {
+            Some(Object::Stream(s)) => s.clone(),
+            _ => return, // CharProc 欠落 → 読み飛ばして継続。
+        };
+
+        // テキストレンダリング行列（テキスト空間の写像。字幅は d 成分等で反映）。
+        // glyph → text は FontMatrix、text → device は [Tfs·Th 0 0 Tfs 0 Trise] ×
+        // Tm × CTM。合成して CharProc（グリフ空間）→ デバイス空間の CTM を得る。
+        let text_render = Matrix {
+            a: gs.font_size * gs.h_scale / 100.0,
+            b: 0.0,
+            c: 0.0,
+            d: gs.font_size,
+            e: 0.0,
+            f: gs.rise,
+        };
+        let char_ctm = t3
+            .font_matrix
+            .then(&text_render)
+            .then(&self.text_matrix)
+            .then(&gs.ctm);
+
+        // CharProc 実行時のリソース（フォント優先、無ければ呼び出し元）。
+        let form_res = t3
+            .resources
+            .clone()
+            .unwrap_or_else(|| page_resources.clone());
+
+        let data = match self.doc.get_stream_data(&proc_stream) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let ops = match parse_content(&data) {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+
+        // q 相当の退避: 新しい状態を積み、CTM を差し替える。塗り色・
+        // クリップ・ソフトマスク・不透明度・ブレンドモードは現在状態を継承する
+        // （d1 グリフはこの塗り色で描かれる。d0 は CharProc 内で上書き可能）。
+        let saved_len = self.stack.len();
+        let mut gstate = gs.clone();
+        gstate.ctm = char_ctm;
+        // グリフ描画の入れ子でテキスト状態が汚染されないよう、テキスト固有の
+        // 状態は初期化する（CharProc 内が独自にテキストを描く場合に備える）。
+        self.stack.push(gstate);
+
+        // 構築中パス・テキスト行列・d1 ロックを退避する。
+        let saved_path = std::mem::take(&mut self.path);
+        let saved_cur = self.current.take();
+        let saved_start = self.start.take();
+        let saved_pending = std::mem::replace(&mut self.pending_clip, PendingClip::None);
+        let saved_tm = self.text_matrix;
+        let saved_lm = self.line_matrix;
+        let saved_lock = self.type3_color_locked;
+        // このグリフの CharProc は独自の d0/d1 で色ロックを決めるので解除して入る。
+        self.type3_color_locked = false;
+
+        self.depth += 1;
+        for op in &ops {
+            if self.check_cancel_throttled() {
+                break;
+            }
+            self.exec(op, &form_res);
+        }
+        self.depth -= 1;
+
+        self.path = saved_path;
+        self.current = saved_cur;
+        self.start = saved_start;
+        self.pending_clip = saved_pending;
+        self.text_matrix = saved_tm;
+        self.line_matrix = saved_lm;
+        self.type3_color_locked = saved_lock;
+        self.stack.truncate(saved_len.max(1));
+    }
+}
+
+/// Type3 の `d1` グリフ実行中に無視すべき色・画像関連の演算子か。
+///
+/// 色設定（`g`/`rg`/`k`/`cs`/`sc` などとその大文字版）・シェーディング（`sh`）・
+/// 画像描画（`Do`/`BI`）が対象。`d1` は形状のみを定義し、色はテキスト状態から
+/// 取るため、これらは無視される（§9.6.5.3）。
+fn is_color_or_image_op(op: &str) -> bool {
+    matches!(
+        op,
+        "g" | "G"
+            | "rg"
+            | "RG"
+            | "k"
+            | "K"
+            | "cs"
+            | "CS"
+            | "sc"
+            | "scn"
+            | "SC"
+            | "SCN"
+            | "sh"
+            | "Do"
+            | "BI"
+    )
 }
 
 /// TrueType のアウトライン（2 次ベジェ）を [`Path`]（3 次ベジェ）へ変換する。

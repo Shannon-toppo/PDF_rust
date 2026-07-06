@@ -147,6 +147,14 @@ impl FontDecoder {
     }
 
     pub(crate) fn load_widths(doc: &Document, font: &Dictionary, two_byte: bool) -> WidthSource {
+        // Type3 フォントの /Widths はグリフ空間の値なので、/FontMatrix の水平
+        // スケール（成分 a）を掛けてテキスト空間（em）へ換算し、通常フォントと
+        // 同じ「1000 分の 1 em」表現へ正規化する。他フォントは 1.0 倍（無変換）。
+        let type3_scale = if font.get("Subtype").and_then(|o| o.as_name().ok()) == Some("Type3") {
+            type3_width_scale(doc, font)
+        } else {
+            1.0
+        };
         if two_byte {
             // Type0: /DescendantFonts [0] に CID フォントの幅がある
             let desc = doc
@@ -176,7 +184,7 @@ impl FontDecoder {
                 .unwrap_or(0) as u32;
             let widths: Vec<f64> = ws
                 .iter()
-                .map(|o| doc.resolve(o).as_number().unwrap_or(500.0))
+                .map(|o| doc.resolve(o).as_number().unwrap_or(500.0) * type3_scale)
                 .collect();
             return WidthSource::Simple { first_char, widths };
         }
@@ -298,6 +306,28 @@ fn parse_cid_w_array(doc: &Document, w: &[Object], map: &mut HashMap<u32, f64>) 
             }
             None => break,
         }
+    }
+}
+
+/// Type3 フォントの `/Widths` をレンダラ・抽出共通の「1000 分の 1 em」表現へ
+/// 換算する係数を返す。
+///
+/// Type3 の `/Widths` はグリフ空間の値で、テキスト空間（em）へは `/FontMatrix`
+/// の水平スケール（成分 a）を掛けて写す。共通の幅表現は「1000 分の 1 em」
+/// （消費側は `w0 / 1000 * font_size`）なので、`raw_width` に掛ける係数は
+/// `FontMatrix.a * 1000` となる。標準的な `[0.001 0 0 0.001 0 0]` なら 1.0 を
+/// 返し（通常フォントと同じ扱い）、辞書が無い・不正な場合もこの既定を使う。
+pub(crate) fn type3_width_scale(doc: &Document, font: &Dictionary) -> f64 {
+    match doc.dict_get(font, "FontMatrix") {
+        Some(Object::Array(m)) if m.len() == 6 => {
+            let a = doc.resolve(&m[0]).as_number().unwrap_or(0.001);
+            if a.is_finite() {
+                a * 1000.0
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
     }
 }
 
