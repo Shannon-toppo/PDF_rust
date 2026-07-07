@@ -101,6 +101,9 @@ doc.save("edited.pdf")?;     // 完全書き直しで保存
 | `doc.extract_text_spans(index)` | 位置付きテキスト抽出。`Vec<TextSpan { text, bbox, font_size, glyphs }>`（テキスト選択・検索ハイライト用。bbox はユーザー空間）。`glyphs` はグリフ（コード）単位の `SpanGlyph { text, bbox }` 列で、連結するとスパンの `text` に一致する |
 | `doc.search_page(index, query, &SearchOptions)` | ページ内テキスト検索。`Vec<SearchHit { rects }>`（矩形は行ごとにマージ、行を跨ぐヒットは複数矩形）。`SearchOptions { case_insensitive }`。スパン跨ぎ・行跨ぎ（空白 1 個を仮定）に対応。正規表現は非対応 |
 | `doc.search(query, &SearchOptions)` | 全ページ検索。`Vec<(ページ番号, SearchHit)>` をページ順で返す |
+| `selection::span_at(&spans, x, y)` / `selection::glyph_at(&spans, x, y)` | 点→スパン/グリフの厳密ヒットテスト（境界箱内包）。`glyph_at` は `TextPosition { span, glyph }`（スパン列への添字の組）を返す。座標はページのユーザー空間 |
+| `selection::nearest_glyph(&spans, x, y)` | 最近傍グリフへのスナップ（キャレット・ドラッグ選択用）。縦のはみ出し → 横のはみ出しの 2 段階距離で、行末より右のクリックは同じ行の末尾に吸着する |
+| `selection::select_range(&spans, a, b)` | 2 位置間（両端含む、順序は自動正規化）の範囲選択。`Selection { text, rects }` を返す。`text` は検索と同じ行ヒューリスティックで空白/改行を復元（クリップボード用）、`rects` は行ごとにマージしたハイライト矩形。`spans` は `extract_text_spans` の結果を呼び出し側でキャッシュして渡す |
 | `doc.render_page(index, scale)` | ページを `Pixmap`（RGBA）にラスタライズ（注釈の外観 `/AP` 込み）。`pixmap.save_png(path)` / `pixmap.to_png()` で PNG 化。`render_page_with` の薄いラッパ |
 | `doc.render_page_with(index, &RenderOptions)` | オプション付きラスタライズ。`RenderOptions { scale, region, cancel, annotations, quality }` で領域（タイル）レンダリング・協調キャンセル（`PdfError::Cancelled`）・注釈の ON/OFF・品質切替（`Fast` = AA 1x + 最近傍補間）を制御 |
 | `doc.render_page_into(index, &RenderOptions, &mut Pixmap)` | 出力先 `Pixmap` を再利用する変種（連続レンダリングでの再確保回避。サイズ不一致は内部で作り直す） |
@@ -392,6 +395,7 @@ PDF は追記による更新（incremental update）が可能で、その場合 
 | `text` | テキスト抽出。ToUnicode CMap（bfchar/bfrange）、Form XObject 再帰、改行/空白ヒューリスティック、位置付きスパン抽出（`TextSpan`） |
 | `interactive` | ビューワー機能。しおり（/Outlines）、リンク注釈、宛先解決（明示配列・名前付き）、ページラベル（/PageLabels 数値ツリー） |
 | `search` | テキスト検索。スパン連結（境界箱中心による同一行判定 + 隙間/行境界への空白仮定）→ リテラル照合 → 行ごとのハイライト矩形マージ |
+| `selection` | テキスト選択支援。点→グリフのヒットテスト（`span_at`/`glyph_at`/`nearest_glyph`）と範囲選択（`select_range` → 選択テキスト + 行マージ矩形）。行判定は `search` と共有 |
 | `font` | 標準 14 フォントの幅テーブル（AFM 由来）、WinAnsi ⇔ Unicode |
 | `truetype` | TTF/TTC パーサ。cmap format 4/12、hmtx/head/hhea/maxp/OS∕ 2/post/name/loca/glyf。OTTO sfnt は `CFF ` テーブルを `cff` 経由でデコード |
 | `cff` | CFF（Compact Font Format）パーサと Type 2 チャーストリング解釈器。CFF / OpenType-CFF / `/FontFile3`（OpenType・Type1C・CIDFontType0C）対応 |
@@ -488,6 +492,9 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
   （`/AP` `/N`。`/AS` 状態選択、Hidden/NoView フラグ対応）
 - ✅ テキスト検索: `search_page` / `search`（大文字小文字無視オプション、
   スパン跨ぎ・行跨ぎマッチ、行ごとのハイライト矩形）
+- ✅ テキスト選択支援: `selection` モジュール（点→グリフのヒットテスト
+  `span_at`/`glyph_at`/`nearest_glyph`、範囲選択 `select_range` = 選択
+  テキスト + 行マージ矩形。行判定ヒューリスティックは検索と共有）
 
 ### 制限
 
