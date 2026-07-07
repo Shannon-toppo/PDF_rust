@@ -31,7 +31,8 @@ use crate::text::TextSpan;
 const LINE_Y_TOLERANCE: f64 = 0.5;
 
 /// 空白 1 個を仮定する水平隙間の下限（実効フォントサイズに対する割合）。
-const GAP_SPACE_RATIO: f64 = 0.3;
+/// [`crate::selection`] の選択テキスト復元でも同じ閾値を使う。
+pub(crate) const GAP_SPACE_RATIO: f64 = 0.3;
 
 /// 検索オプション。
 #[derive(Debug, Clone, Default)]
@@ -184,7 +185,7 @@ fn build_search_chars(spans: &[TextSpan]) -> Vec<SearchChar> {
 
 /// 2 スパンの行判定・隙間判定に使う実効サイズ。フォントサイズが取れない
 /// （0 や非有限の）場合は境界箱の高さで代用する。
-fn effective_size(a: &TextSpan, b: &TextSpan) -> f64 {
+pub(crate) fn effective_size(a: &TextSpan, b: &TextSpan) -> f64 {
     let fs = a.font_size.max(b.font_size);
     if fs.is_finite() && fs > 0.0 {
         return fs;
@@ -195,7 +196,7 @@ fn effective_size(a: &TextSpan, b: &TextSpan) -> f64 {
 }
 
 /// 境界箱の縦中心の差が実効サイズの [`LINE_Y_TOLERANCE`] 以内なら同一行。
-fn is_same_line(a: &TextSpan, b: &TextSpan, size: f64) -> bool {
+pub(crate) fn is_same_line(a: &TextSpan, b: &TextSpan, size: f64) -> bool {
     let cy_a = (a.bbox[1] + a.bbox[3]) / 2.0;
     let cy_b = (b.bbox[1] + b.bbox[3]) / 2.0;
     (cy_a - cy_b).abs() <= LINE_Y_TOLERANCE * size
