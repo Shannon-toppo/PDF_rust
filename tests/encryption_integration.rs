@@ -1,13 +1,17 @@
 //! 暗号化 PDF（V1/V2/V4/V5）の読み込み統合テスト。
 //!
-//! フィクスチャは `tests/fixtures/encrypted_*.pdf`（PyMuPDF で生成。
+//! フィクスチャは `tests/fixtures/encrypted_*.pdf`（PyMuPDF で生成。R5 と
+//! `*_plainmeta.pdf` は OpenSSL で組み立てて MuPDF で検証したもの。
 //! 再生成スクリプトは `tests/fixtures/gen_encrypted_pdfs.py`）。
-//! ユーザーパスワード = 空、オーナーパスワード = "owner-secret"。
+//! ユーザーパスワード = 空（`*_userpw.pdf` は "user-secret"）、
+//! オーナーパスワード = "owner-secret"。
 //! 期待テキスト: "Hello, Encrypted PDF!"
 
-use pdf_rust::Document;
+use pdf_rust::{Document, PdfError};
 
 const EXPECTED: &str = "Hello, Encrypted PDF!";
+/// 生成スクリプトが直接組み立てたフィクスチャの `/Title`（文字列の復号確認用）。
+const MANUAL_TITLE: &str = "Encrypted Title";
 
 fn load_fixture(name: &str) -> Vec<u8> {
     let path = format!("tests/fixtures/{name}");
@@ -55,6 +59,73 @@ fn decrypts_aes_128() {
 #[test]
 fn decrypts_aes_256() {
     assert_decrypted("encrypted_aes_256.pdf");
+}
+
+/// V5 / R5 AESV3: AES-256、空ユーザーパスワード（Acrobat 9 の暫定方式）。
+#[test]
+fn decrypts_aes_256_r5() {
+    assert_decrypted("encrypted_aes_256_r5.pdf");
+}
+
+/// R5 でユーザーパスワードが設定された PDF は、ユーザー・オーナーどちらの
+/// パスワードでも開け、ストリームと文字列の両方が復号される。
+/// このフィクスチャの /U・/O は 127 バイトまでゼロ埋めされている。
+#[test]
+fn r5_opens_with_user_or_owner_password() {
+    let bytes = load_fixture("encrypted_aes_256_r5_userpw.pdf");
+    for pw in ["user-secret", "owner-secret"] {
+        let doc = Document::from_bytes_with_password(&bytes, pw.as_bytes())
+            .unwrap_or_else(|e| panic!("{pw}: {e}"));
+        assert!(doc.extract_text(0).unwrap().contains(EXPECTED), "{pw}");
+        assert_eq!(doc.title().as_deref(), Some(MANUAL_TITLE), "{pw}");
+    }
+}
+
+/// R5 でパスワードが無い・間違っている場合は明示的なエラーになる。
+#[test]
+fn r5_rejects_missing_or_wrong_password() {
+    let bytes = load_fixture("encrypted_aes_256_r5_userpw.pdf");
+    for pw in [&b""[..], b"wrong", b"user-secret "] {
+        match Document::from_bytes_with_password(&bytes, pw) {
+            Err(PdfError::Invalid(m)) => assert!(m.contains("password"), "{m}"),
+            other => panic!("{pw:?}: unexpected result {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+/// 暗号化されていないストリーム（`/EncryptMetadata false` の `/Type /Metadata` と
+/// `/Crypt` の `/Identity` 指定）は復号せず、再保存しても内容が変わらない。
+fn assert_plaintext_streams_survive(name: &str) {
+    let xmp = format!("{:<64}", "<x:xmpmeta>Plain XMP Metadata</x:xmpmeta>");
+    let mut doc = Document::from_bytes(&load_fixture(name)).unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let reloaded = Document::from_bytes(&saved).unwrap();
+    for (label, doc) in [("loaded", &doc), ("resaved", &reloaded)] {
+        // 暗号化されている側（本文ストリームと文字列）は従来どおり復号される。
+        assert!(doc.extract_text(0).unwrap().contains(EXPECTED), "{label}");
+        assert_eq!(doc.title().as_deref(), Some(MANUAL_TITLE), "{label}");
+        for num in [8, 9] {
+            let stream = doc.get_object((num, 0)).unwrap().as_stream().unwrap();
+            let data = doc.get_stream_data(stream).unwrap();
+            let text = String::from_utf8_lossy(&data);
+            assert_eq!(text, xmp, "{name} {label}: object {num}");
+        }
+    }
+}
+
+#[test]
+fn plaintext_streams_survive_r4() {
+    assert_plaintext_streams_survive("encrypted_aes_128_plainmeta.pdf");
+}
+
+#[test]
+fn plaintext_streams_survive_r5() {
+    assert_plaintext_streams_survive("encrypted_aes_256_r5_plainmeta.pdf");
+}
+
+#[test]
+fn plaintext_streams_survive_r6() {
+    assert_plaintext_streams_survive("encrypted_aes_256_plainmeta.pdf");
 }
 
 /// オーナーパスワードでも開けるはず（ユーザーパスワード認証経由）。

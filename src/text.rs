@@ -1099,8 +1099,10 @@ fn bytes_to_code(bytes: &[u8]) -> Option<u32> {
 /// UTF-16BE のバイト列を文字列へ（サロゲートペア対応）。
 fn utf16be_to_string(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&c| u16::from_be_bytes(c))
         .collect();
     String::from_utf16_lossy(&units)
 }

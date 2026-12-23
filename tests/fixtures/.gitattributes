@@ -1,0 +1,3 @@
+# 暗号化部分が短く NUL を含まないため、git にテキストと誤判定されて改行変換で壊れる。
+encrypted_*_r5*.pdf binary
+encrypted_*_plainmeta.pdf binary

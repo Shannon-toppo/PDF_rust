@@ -499,10 +499,13 @@ cargo test          # ユニット 206 + 統合 61 + doctest 3
 ### 制限
 
 - ✅ 暗号化 PDF（標準セキュリティハンドラ）— V1/V2/V4（RC4-40/128・
-  AES-128）と V5/R6（AES-256）に対応。ユーザーパスワード認証（既定で
+  AES-128）と V5/R5（AES-256。Acrobat 9 の暫定方式）・V5/R6（AES-256）に
+  対応。ユーザーまたは所有者パスワードで認証（既定で
   空文字列）。`Document::from_bytes_with_password` で任意 PW 指定可。
-  再保存は復号後の平文として書き出す（再暗号化はしない）。R5（非推奨）
-  と非標準 `/Filter` ハンドラは未対応
+  再保存は復号後の平文として書き出す（再暗号化はしない）。
+  `/EncryptMetadata false` のメタデータと `/Crypt` の `/Identity` 指定
+  ストリームは、もともと平文なので復号せずそのまま保持する。
+  非標準 `/Filter` ハンドラは未対応
 - ❌ CFF アウトライン（`.otf`）— `load_font_from_bytes` が `PdfError::Font` を返す
 - ❌ 縦書き（Identity-V）— 横書き（Identity-H）のみ対応
 - ✅ 画像: JPEG（DCTDecode。baseline / extended-sequential / progressive）をデコード対応

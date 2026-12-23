@@ -47,7 +47,7 @@ cargo run --example render_page -- <in.pdf> <out.png> [page] [scale]  # ペー�
 - **保存は完全書き直し**。読み込んだ ObjStm/XRef ストリームはロード時に展開・破棄される。`to_bytes`/`save` は `&mut self`（保存時に埋め込みフォントのサブセットと FontFile2/W/ToUnicode を冪等に再生成するため）。
 - **耐故障性が仕様**: 壊れた PDF は読めるだけ読む。/Length が嘘なら `endstream` を走査、xref が壊れていれば全走査で再構築（`xref::reconstruct`）、不正トークンは可能な限り読み飛ばす。パース系のエラーで panic しないこと。
 - **フォント・画像など外部由来データは信頼できない入力**: `truetype.rs` / `filters/dct.rs` / `render/image.rs` では checked 演算と `data.get(..)` のみ使用。unwrap・直接インデックス禁止。
-- 暗号化 PDF（標準セキュリティハンドラ V1/V2/V4/V5 R6）はユーザーパスワード（既定で空文字列）で復号して読み込む。`Document::from_bytes_with_password` で任意パスワードを指定可能。再保存は復号後の平文として書き出す（再暗号化はしない）。非標準 `/Filter` や R5 暫定方式は `PdfError::Invalid`。CFF アウトライン（.otf）は `PdfError::Font` で明示的に拒否する。
+- 暗号化 PDF（標準セキュリティハンドラ V1/V2/V4/V5 R5・R6）はユーザーパスワード（既定で空文字列）で復号して読み込む。`Document::from_bytes_with_password` で任意パスワードを指定可能。再保存は復号後の平文として書き出す（再暗号化はしない）。R5（Acrobat 9 の暫定方式）と R6 はパスワードハッシュだけが違い、`security.rs` の `v5_hash` で分岐する。非標準 `/Filter` は `PdfError::Invalid`。CFF アウトライン（.otf）は `PdfError::Font` で明示的に拒否する。
 
 ## テストの約束事
 

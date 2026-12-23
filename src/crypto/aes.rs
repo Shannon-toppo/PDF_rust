@@ -249,11 +249,11 @@ fn inv_mix_columns(block: &mut [u8; 16]) {
 fn encrypt_block(block: &mut [u8; 16], rk: &RoundKeys) {
     let nr = rk.rounds();
     add_round_key(block, &rk.keys[0]);
-    for round in 1..nr {
+    for key in &rk.keys[1..nr] {
         sub_bytes(block);
         shift_rows(block);
         mix_columns(block);
-        add_round_key(block, &rk.keys[round]);
+        add_round_key(block, key);
     }
     sub_bytes(block);
     shift_rows(block);
@@ -356,7 +356,7 @@ pub fn aes_decrypt_block_no_iv(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16]>
     Ok(b)
 }
 
-/// CBC モードでパディング無しに復号する（V5 R6 のハッシュ計算で使う）。
+/// CBC モードでパディング無しに復号する（V5 のファイル鍵の取り出しで使う）。
 /// `iv` 込みではなく、別途指定。長さは 16 の倍数でなければならない。
 pub fn aes_cbc_decrypt_nopad(key: &[u8], iv: &[u8; 16], cipher: &[u8]) -> Result<Vec<u8>> {
     if !cipher.len().is_multiple_of(16) {

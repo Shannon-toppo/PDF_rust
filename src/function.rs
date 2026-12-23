@@ -63,7 +63,7 @@ impl PdfFunction {
             ));
         }
         let n_inputs = domain.len() / 2;
-        let domain_pairs: Vec<[f64; 2]> = domain.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        let domain_pairs: Vec<[f64; 2]> = domain.as_chunks().0.to_vec();
 
         // /Range（オプション）
         let range_pairs: Option<Vec<[f64; 2]>> = match dict.get("Range") {
@@ -73,7 +73,7 @@ impl PdfFunction {
                 if rv.len() % 2 != 0 {
                     None
                 } else {
-                    Some(rv.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+                    Some(rv.as_chunks().0.to_vec())
                 }
             }
         };
@@ -239,12 +239,14 @@ fn build_type0(
         Some(o) => {
             if let Ok(arr) = o.as_array() {
                 if arr.len() >= n_inputs * 2 {
-                    arr.chunks_exact(2)
+                    arr.as_chunks()
+                        .0
+                        .iter()
                         .take(n_inputs)
-                        .map(|c| {
-                            let a = doc.resolve(&c[0]).as_number().unwrap_or(0.0);
+                        .map(|[c0, c1]| {
+                            let a = doc.resolve(c0).as_number().unwrap_or(0.0);
                             let b = doc
-                                .resolve(&c[1])
+                                .resolve(c1)
                                 .as_number()
                                 .unwrap_or(*size.first().unwrap_or(&1) as f64 - 1.0);
                             [a, b]
@@ -265,11 +267,13 @@ fn build_type0(
         Some(o) => {
             if let Ok(arr) = o.as_array() {
                 if arr.len() >= n_outputs * 2 {
-                    arr.chunks_exact(2)
+                    arr.as_chunks()
+                        .0
+                        .iter()
                         .take(n_outputs)
-                        .map(|c| {
-                            let a = doc.resolve(&c[0]).as_number().unwrap_or(0.0);
-                            let b = doc.resolve(&c[1]).as_number().unwrap_or(1.0);
+                        .map(|[c0, c1]| {
+                            let a = doc.resolve(c0).as_number().unwrap_or(0.0);
+                            let b = doc.resolve(c1).as_number().unwrap_or(1.0);
                             [a, b]
                         })
                         .collect()
@@ -558,10 +562,12 @@ fn build_type3(
     let encode: Vec<[f64; 2]> = match doc.dict_get(dict, "Encode") {
         Some(o) => {
             if let Ok(arr) = o.as_array() {
-                arr.chunks_exact(2)
-                    .map(|c| {
-                        let a = doc.resolve(&c[0]).as_number().unwrap_or(0.0);
-                        let b = doc.resolve(&c[1]).as_number().unwrap_or(1.0);
+                arr.as_chunks()
+                    .0
+                    .iter()
+                    .map(|[c0, c1]| {
+                        let a = doc.resolve(c0).as_number().unwrap_or(0.0);
+                        let b = doc.resolve(c1).as_number().unwrap_or(1.0);
                         [a, b]
                     })
                     .collect()
