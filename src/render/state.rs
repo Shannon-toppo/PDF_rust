@@ -1051,7 +1051,9 @@ impl<'a> Renderer<'a> {
         // オフスクリーンから被覆率マスクを構築する。
         let mut data: Vec<u8> = off
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| {
                 if is_luminosity {
                     // 合成後の RGB から輝度を計算（PDF の標準係数）。

@@ -98,12 +98,8 @@ impl Pixmap {
 
     /// 全面を単色（不透明）で塗りつぶす。
     pub fn fill(&mut self, rgb: [u8; 3]) {
-        for px in self.data.chunks_exact_mut(4) {
-            px[0] = rgb[0];
-            px[1] = rgb[1];
-            px[2] = rgb[2];
-            px[3] = 0xFF;
-        }
+        let [r, g, b] = rgb;
+        self.data.as_chunks_mut().0.fill([r, g, b, 0xFF]);
     }
 
     /// ピクセル位置のバッファ先頭インデックス。範囲外なら `None`。

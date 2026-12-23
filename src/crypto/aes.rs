@@ -249,11 +249,11 @@ fn inv_mix_columns(block: &mut [u8; 16]) {
 fn encrypt_block(block: &mut [u8; 16], rk: &RoundKeys) {
     let nr = rk.rounds();
     add_round_key(block, &rk.keys[0]);
-    for round in 1..nr {
+    for key in &rk.keys[1..nr] {
         sub_bytes(block);
         shift_rows(block);
         mix_columns(block);
-        add_round_key(block, &rk.keys[round]);
+        add_round_key(block, key);
     }
     sub_bytes(block);
     shift_rows(block);
