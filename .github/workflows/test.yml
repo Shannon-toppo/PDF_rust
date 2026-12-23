@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # 描画・サブセットのテストが C:\Windows\Fonts のフォントを使うため Windows で実行する。
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable に更新
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      # フォントが無い環境ではテストがスキップされて成功扱いになる。
+      # どれがスキップされたかをログに残すため --show-output を付ける。
+      - name: 全テスト（ユニット + 統合 + doctest）
+        run: cargo test --locked -- --show-output
