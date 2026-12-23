@@ -4,11 +4,12 @@
 //! - V1 / R2: 40bit RC4
 //! - V2 / R3: 40-128bit RC4
 //! - V4 / R4: 128bit RC4 または AES-128（`/CF` `/StmF` `/StrF`）
+//! - V5 / R5: 256bit AES（Acrobat 9 の暫定方式。Adobe Supplement to ISO 32000,
+//!   ExtensionLevel 3。PDF 2.0 で非推奨になったが既存ファイルが残っている）
 //! - V5 / R6: 256bit AES（PDF 2.0）
 //!
-//! V5 R5 は ISO で取り消された暫定方式のため未対応（古い Acrobat の限られた
-//! バージョンしか生成しない）。空ユーザーパスワード PDF を読めるようにする
-//! のが第一目的。
+//! R5 と R6 の違いはパスワードのハッシュ計算だけで、辞書の構成・ファイル鍵の
+//! 取り出し方・本体の AES-256 CBC は共通。
 
 use crate::crypto::{aes, md5, rc4, sha2};
 use crate::error::{PdfError, Result};
@@ -30,7 +31,7 @@ enum CryptMethod {
 /// パース済みの `/Encrypt` 辞書とそれに紐づく派生ファイル鍵。
 #[derive(Debug)]
 pub struct StandardHandler {
-    /// PDF 2.0 R6 の場合は 32 バイト、それ以外は 5..=16 バイト。
+    /// V5（R5/R6）の場合は 32 バイト、それ以外は 5..=16 バイト。
     file_key: Vec<u8>,
     /// V（暗号スキームのバージョン）。1/2/4/5。
     v: i64,
@@ -40,6 +41,8 @@ pub struct StandardHandler {
     str_method: CryptMethod,
     /// ストリームに適用する暗号化。
     stm_method: CryptMethod,
+    /// `/EncryptMetadata`（既定 true）。V4 以降でのみ意味を持つ。
+    encrypt_metadata: bool,
 }
 
 /// PDF 標準のパスワードパディング（32 バイト、Algorithm 2 step a）。
@@ -51,7 +54,7 @@ const PAD: [u8; 32] = [
 impl StandardHandler {
     /// `/Encrypt` 辞書とトレーラの `/ID` から、`password` で開けるか試す。
     /// 開ければ復号鍵を保持したハンドラを返す。`/ID` は最低 1 要素必要
-    /// （R2-R4 のときに使うため。R6 では参照しない）。
+    /// （R2-R4 のときに使うため。R5/R6 では参照しない）。
     ///
     /// `resolve` は辞書内の間接参照を平坦化するためのコールバック。
     pub fn new(
@@ -123,13 +126,13 @@ impl StandardHandler {
         let id0 = ids.first().cloned().unwrap_or_default();
 
         // 鍵生成と認証はバージョンで分岐。
-        let file_key = if r >= 6 {
-            // PDF 2.0: U/UE と O/OE を使う AES-256 ベース。
+        let file_key = if r >= 5 {
+            // V5: U/UE と O/OE を使う AES-256 ベース。
             let ue = get_string(encrypt, "UE", &resolve)
-                .ok_or_else(|| PdfError::Invalid("missing /UE in V5/R6 /Encrypt".into()))?;
+                .ok_or_else(|| PdfError::Invalid("missing /UE in V5 /Encrypt".into()))?;
             let oe = get_string(encrypt, "OE", &resolve)
-                .ok_or_else(|| PdfError::Invalid("missing /OE in V5/R6 /Encrypt".into()))?;
-            authenticate_r6(password, &u, &ue, &o, &oe)?
+                .ok_or_else(|| PdfError::Invalid("missing /OE in V5 /Encrypt".into()))?;
+            authenticate_v5(password, r, &u, &ue, &o, &oe)?
         } else {
             // V1/V2/V4
             authenticate_r2_to_r4(
@@ -150,7 +153,40 @@ impl StandardHandler {
             r,
             str_method,
             stm_method,
+            encrypt_metadata,
         })
+    }
+
+    /// 暗号化 PDF の中で、本体が平文のまま置かれているストリームかを辞書から
+    /// 判定する（該当するものを復号すると中身が壊れる）。V4 以降の次の 2 つ:
+    ///
+    /// - `/EncryptMetadata false` のときの `/Type /Metadata`
+    /// - 先頭フィルタが `/Crypt` で、`/DecodeParms` の `/Name` が `/Identity`
+    ///   （省略時の既定値も `/Identity`）
+    pub fn is_plaintext_stream(&self, dict: &Dictionary) -> bool {
+        if self.v < 4 {
+            return false;
+        }
+        let name_is =
+            |o: Option<&Object>, want: &str| matches!(o, Some(Object::Name(n)) if n == want);
+        if !self.encrypt_metadata && name_is(dict.get("Type"), "Metadata") {
+            return true;
+        }
+        // /Filter と /DecodeParms は単体でも配列でもよい。/Crypt は先頭に限られる。
+        let first = |key: &str| match dict.get(key) {
+            Some(Object::Array(a)) => a.first(),
+            other => other,
+        };
+        if !name_is(first("Filter"), "Crypt") {
+            return false;
+        }
+        match first("DecodeParms") {
+            Some(Object::Dictionary(d)) => {
+                d.get("Name").is_none() || name_is(d.get("Name"), "Identity")
+            }
+            None | Some(Object::Null) => true,
+            _ => false,
+        }
     }
 
     /// 文字列を復号する（`obj_id` はその文字列を含む間接オブジェクトの ID）。
@@ -343,7 +379,7 @@ fn recover_user_password_r2_r4(password: &[u8], r: i64, o: &[u8]) -> Result<Vec<
 }
 
 // ---------------------------------------------------------------------------
-// V5 R6 (AES-256) の鍵生成と認証
+// V5 R5/R6 (AES-256) の鍵生成と認証
 // ---------------------------------------------------------------------------
 
 /// PDF 2.0 §7.6.4.3.4 のハッシュアルゴリズム（R6）。`u_bytes` はオーナー側の
@@ -406,54 +442,49 @@ fn mod3_first16(bytes: &[u8]) -> u8 {
     acc as u8
 }
 
-fn authenticate_r6(password: &[u8], u: &[u8], ue: &[u8], o: &[u8], oe: &[u8]) -> Result<Vec<u8>> {
-    if u.len() < 48 || ue.len() < 32 {
-        return Err(PdfError::Invalid(
-            "V5/R6 /U or /UE has unexpected length".into(),
-        ));
-    }
-    let u_hash = &u[..32];
-    let u_valid_salt = &u[32..40];
-    let u_key_salt = &u[40..48];
-    let o_hash = &o[..32];
-    let o_valid_salt = &o[32..40];
-    let o_key_salt = &o[40..48];
-    let pw = if password.len() > 127 {
-        &password[..127]
+/// V5 のパスワードハッシュ。まず SHA-256(password || salt || u_bytes) を計算し、
+/// R5 はそれをそのまま使い、R6 はさらに [`r6_hash`] で強化する。
+fn v5_hash(r: i64, password: &[u8], salt: &[u8], u_bytes: Option<&[u8]>) -> Vec<u8> {
+    let mut input = Vec::with_capacity(password.len() + salt.len() + 48);
+    input.extend_from_slice(password);
+    input.extend_from_slice(salt);
+    input.extend_from_slice(u_bytes.unwrap_or_default());
+    let h = sha2::sha256(&input);
+    if r == 5 {
+        h.to_vec()
     } else {
-        password
-    };
-
-    // a) Owner password を試す（仕様の順序は所有者 → ユーザー だが、空 PW
-    //    のユーザー検証が成功する PDF が多いのでユーザー側を先に試す）。
-    let mut input = Vec::with_capacity(pw.len() + 8);
-    input.extend_from_slice(pw);
-    input.extend_from_slice(u_valid_salt);
-    let h = r6_hash(pw, &sha2::sha256(&input), None);
-    if &h[..32] == u_hash {
-        // ユーザーパスワード一致 → /UE から鍵を作る。
-        let mut input2 = Vec::with_capacity(pw.len() + 8);
-        input2.extend_from_slice(pw);
-        input2.extend_from_slice(u_key_salt);
-        let intermediate = r6_hash(pw, &sha2::sha256(&input2), None);
-        let key = decrypt_file_key_r6(&intermediate, ue)?;
-        return Ok(key);
+        r6_hash(password, &h, u_bytes)
     }
+}
 
-    // b) 所有者パスワードとして試す。
-    let mut input = Vec::with_capacity(pw.len() + 8 + 48);
-    input.extend_from_slice(pw);
-    input.extend_from_slice(o_valid_salt);
-    input.extend_from_slice(&u[..48]);
-    let h = r6_hash(pw, &sha2::sha256(&input), Some(&u[..48]));
-    if &h[..32] == o_hash {
-        let mut input2 = Vec::with_capacity(pw.len() + 8 + 48);
-        input2.extend_from_slice(pw);
-        input2.extend_from_slice(o_key_salt);
-        input2.extend_from_slice(&u[..48]);
-        let intermediate = r6_hash(pw, &sha2::sha256(&input2), Some(&u[..48]));
-        let key = decrypt_file_key_r6(&intermediate, oe)?;
-        return Ok(key);
+/// ユーザーパスワードか所有者パスワードで認証し、/UE か /OE からファイル鍵を
+/// 取り出す（R5 は ExtensionLevel 3 の Algorithm 3.2a、R6 は PDF 2.0 の
+/// Algorithm 2.A）。
+fn authenticate_v5(
+    password: &[u8],
+    r: i64,
+    u: &[u8],
+    ue: &[u8],
+    o: &[u8],
+    oe: &[u8],
+) -> Result<Vec<u8>> {
+    // /U と /O は「ハッシュ 32 + 検証ソルト 8 + 鍵ソルト 8」の 48 バイト。
+    // 後ろに余分なパディングが付くファイルもあるので先頭 48 バイトだけを使う。
+    let (Some(u), Some(o)) = (u.get(..48), o.get(..48)) else {
+        return Err(PdfError::Invalid(
+            "V5 /U or /O has unexpected length".into(),
+        ));
+    };
+    let pw = &password[..password.len().min(127)];
+
+    // 仕様の順序は所有者 → ユーザーだが、空のユーザーパスワードで開ける PDF が
+    // 多いのでユーザー側を先に試す。
+    if v5_hash(r, pw, &u[32..40], None) == u[..32] {
+        return decrypt_file_key_v5(&v5_hash(r, pw, &u[40..48], None), ue);
+    }
+    // 所有者側のハッシュには /U の 48 バイトも混ぜる。
+    if v5_hash(r, pw, &o[32..40], Some(u)) == o[..32] {
+        return decrypt_file_key_v5(&v5_hash(r, pw, &o[40..48], Some(u)), oe);
     }
 
     Err(PdfError::Invalid(
@@ -461,13 +492,13 @@ fn authenticate_r6(password: &[u8], u: &[u8], ue: &[u8], o: &[u8], oe: &[u8]) ->
     ))
 }
 
-fn decrypt_file_key_r6(intermediate: &[u8], encrypted_key: &[u8]) -> Result<Vec<u8>> {
-    if intermediate.len() < 32 || encrypted_key.len() < 32 {
-        return Err(PdfError::Invalid("V5/R6 intermediate key too short".into()));
-    }
-    let iv = [0u8; 16];
-    let out = aes::aes_cbc_decrypt_nopad(&intermediate[..32], &iv, &encrypted_key[..32])?;
-    Ok(out)
+fn decrypt_file_key_v5(intermediate: &[u8], encrypted_key: &[u8]) -> Result<Vec<u8>> {
+    let (Some(key), Some(encrypted_key)) = (intermediate.get(..32), encrypted_key.get(..32)) else {
+        return Err(PdfError::Invalid(
+            "V5 /UE or /OE has unexpected length".into(),
+        ));
+    };
+    aes::aes_cbc_decrypt_nopad(key, &[0u8; 16], encrypted_key)
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +549,22 @@ mod tests {
         assert_eq!(p.to_vec(), vec![b'x'; 32]);
     }
 
+    /// 壊れた /Encrypt（V5 の各エントリが短い）で panic せずエラーになる。
+    #[test]
+    fn v5_short_entries_are_errors() {
+        for r in [5, 6] {
+            for (u, o) in [(0, 48), (47, 48), (48, 0), (48, 47)] {
+                let res = authenticate_v5(b"", r, &vec![0; u], &[0; 32], &vec![0; o], &[0; 32]);
+                assert!(res.is_err(), "r={r} u={u} o={o}");
+            }
+        }
+        // パスワードは一致するが /UE が短い場合。
+        let mut u = sha2::sha256(&[0; 8]).to_vec();
+        u.resize(48, 0);
+        assert!(authenticate_v5(b"", 5, &u, &[0; 32], &[0; 48], &[0; 32]).is_ok());
+        assert!(authenticate_v5(b"", 5, &u, &[0; 31], &[0; 48], &[0; 32]).is_err());
+    }
+
     #[test]
     fn object_key_v2_format() {
         // R3 / 128bit、空パスワードで作った想定の合成テスト。
@@ -528,11 +575,57 @@ mod tests {
             r: 3,
             str_method: CryptMethod::Rc4,
             stm_method: CryptMethod::Rc4,
+            encrypt_metadata: true,
         };
         let k_rc4 = handler.object_key((123, 0), false);
         assert_eq!(k_rc4.len(), 16);
         let k_aes = handler.object_key((123, 0), true);
         assert_eq!(k_aes.len(), 16);
         assert_ne!(k_rc4, k_aes);
+    }
+
+    #[test]
+    fn plaintext_stream_detection() {
+        let handler = |v, encrypt_metadata| StandardHandler {
+            file_key: vec![0; 16],
+            v,
+            r: v,
+            str_method: CryptMethod::AesV2,
+            stm_method: CryptMethod::AesV2,
+            encrypt_metadata,
+        };
+        let dict = |src: &str| match crate::parser::Parser::new_at(src.as_bytes(), 0)
+            .parse_object()
+            .unwrap()
+        {
+            Object::Dictionary(d) => d,
+            other => panic!("not a dictionary: {other:?}"),
+        };
+
+        // メタデータは /EncryptMetadata false かつ V4 以降のときだけ平文。
+        let meta = dict("<</Type/Metadata/Subtype/XML>>");
+        assert!(handler(4, false).is_plaintext_stream(&meta));
+        assert!(!handler(4, true).is_plaintext_stream(&meta));
+        assert!(!handler(2, false).is_plaintext_stream(&meta));
+        assert!(!handler(4, false).is_plaintext_stream(&dict("<</Type/XObject>>")));
+
+        // /Crypt は先頭フィルタで /Identity のときだけ平文。
+        for (src, want) in [
+            ("<</Filter/Crypt>>", true),
+            ("<</Filter/Crypt/DecodeParms<</Name/Identity>>>>", true),
+            (
+                "<</Filter[/Crypt/FlateDecode]/DecodeParms[<</Name/Identity>>null]>>",
+                true,
+            ),
+            ("<</Filter/Crypt/DecodeParms<</Name/StdCF>>>>", false),
+            ("<</Filter/FlateDecode>>", false),
+            ("<<>>", false),
+        ] {
+            assert_eq!(
+                handler(4, true).is_plaintext_stream(&dict(src)),
+                want,
+                "{src}"
+            );
+        }
     }
 }

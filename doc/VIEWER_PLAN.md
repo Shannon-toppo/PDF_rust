@@ -199,7 +199,11 @@ Phase 7（性能・制御）・Phase 8（検索・選択）として本計画に
       ユーザーパスワード認証で復号、再保存は平文化。`tests/fixtures/gen_encrypted_pdfs.py`
       で PyMuPDF から 4 種のフィクスチャを生成し、`extract_text` の一致で検証。
       R6 ハードンドハッシュの終了条件は仕様の文言と Acrobat/mupdf 実装で
-      ラウンド番号の indexing が違うため、1-indexed 解釈を採用）
+      ラウンド番号の indexing が違うため、1-indexed 解釈を採用。
+      2026-12-24 に V5/R5（Acrobat 9 の暫定方式）を追加し、平文のまま置かれた
+      メタデータ（`/EncryptMetadata false`・`/Crypt` `/Identity`）を復号して
+      壊していた問題を修正。どちらも MuPDF では書き出せないため、フィクスチャは
+      同スクリプトが OpenSSL で組み立て、MuPDF で開けることを確認して保存する）
 - [x] シェーディング（`sh`、axial/radial）・タイリングパターン（2026-06-19 完了。
       Type 2 (Axial)・Type 3 (Radial) の評価器を `render/shading.rs` に追加し、
       `sh` 演算子と `scn /PatternName`（Pattern 色空間）を `render/state.rs` で

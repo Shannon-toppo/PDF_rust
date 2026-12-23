@@ -1629,8 +1629,8 @@ pub fn encode_text_string(s: &str) -> Vec<u8> {
 
 /// 間接オブジェクト `obj`（オブジェクト ID = `owner`）の中身を再帰的に復号する。
 /// 文字列はその場で復号後の内容に置き換える。ストリームの場合、辞書内の
-/// 文字列も復号した上でストリーム本体も復号する（ただし `/Type /XRef` と
-/// `/Type /Metadata` で `/EncryptMetadata false` の場合は本体を復号しない）。
+/// 文字列も復号した上でストリーム本体も復号する（ただし `/Type /XRef` と、
+/// `StandardHandler::is_plaintext_stream` が平文と判定したものは本体を復号しない）。
 fn decrypt_object_in_place(
     obj: &mut Object,
     owner: ObjectId,
@@ -1676,6 +1676,9 @@ fn decrypt_recursive(
                 if t == "XRef" {
                     return;
                 }
+            }
+            if handler.is_plaintext_stream(&s.dict) {
+                return;
             }
             // PKCS#5 パディング不正などで失敗した場合は元のまま残す（耐性優先）。
             if let Ok(d) = handler.decrypt_stream(owner, &s.data) {

@@ -356,7 +356,7 @@ pub fn aes_decrypt_block_no_iv(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16]>
     Ok(b)
 }
 
-/// CBC モードでパディング無しに復号する（V5 R6 のハッシュ計算で使う）。
+/// CBC モードでパディング無しに復号する（V5 のファイル鍵の取り出しで使う）。
 /// `iv` 込みではなく、別途指定。長さは 16 の倍数でなければならない。
 pub fn aes_cbc_decrypt_nopad(key: &[u8], iv: &[u8; 16], cipher: &[u8]) -> Result<Vec<u8>> {
     if !cipher.len().is_multiple_of(16) {
