@@ -9,6 +9,20 @@ permissions:
   contents: read
 
 jobs:
+  # 整形と静的検査。テストの結果と切り分けられるよう別ジョブにする。
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable に更新
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      - name: 整形チェック
+        run: cargo fmt --check
+      - name: clippy（警告はエラー扱い）
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   test:
     # 描画・サブセットのテストが C:\Windows\Fonts のフォントを使うため Windows で実行する。
     runs-on: windows-latest
